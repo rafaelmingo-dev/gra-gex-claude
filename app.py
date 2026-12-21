@@ -1853,6 +1853,8 @@ with tab5:
     st.json(meta.get('risk_free_rate_source', {}))
     st.write('Diagnóstico da unidade do OI (não comprova unidade contratual):')
     st.json(meta.get('oi_diagnostic', {}))
+    st.write('IDs repetidos no PriceReport (resolução V5: complementares, ticker do cadastro ou exclusão):')
+    st.json(meta.get('price_report_duplicates', {}))
     st.write('Hash dos arquivos B3:')
     st.json(meta.get('source_sha256', {}))
     rows=[]
