@@ -1378,7 +1378,69 @@ def parse_instruments(path):
     return instruments, options
 
 
-def parse_price_report(path, relevant_instrument_ids=None):
+def resolve_price_report_duplicates(prices, expected_symbol_by_id=None, sample_size=5):
+    """Resolve IDs repetidos do PriceReport sem escolha arbitrária (V5).
+
+    1) Registros do mesmo ID que não divergem em nenhum campo preenchido
+       (um só completa o outro) viram um único registro.
+    2) Se ainda divergem, mantém o único registro cujo TckrSymb coincide com o
+       ticker do Cadastro de Instrumentos para aquele ID.
+    3) Persistindo o conflito, o ID inteiro é excluído e registrado.
+    Nenhum valor é inventado ou escolhido por posição no arquivo.
+    """
+    report = {
+        "ids_repetidos": 0, "consolidados_complementares": 0,
+        "resolvidos_por_ticker_cadastro": 0, "excluidos_conflito": 0,
+        "amostra_conflitos": [],
+    }
+    if prices.empty or not prices["instrument_id"].duplicated().any():
+        return prices, report
+    dup_mask = prices["instrument_id"].duplicated(keep=False)
+    unique_part = prices.loc[~dup_mask]
+    dup_part = prices.loc[dup_mask]
+    report["ids_repetidos"] = int(dup_part["instrument_id"].nunique())
+    expected = expected_symbol_by_id or {}
+    kept = []
+    for instrument_id, group in dup_part.groupby("instrument_id", sort=True):
+        divergent = [c for c in group.columns if group[c].nunique(dropna=True) > 1]
+        if not divergent:
+            kept.append(group.groupby("instrument_id", sort=False).first().reset_index())
+            report["consolidados_complementares"] += 1
+            continue
+        ticker = expected.get(instrument_id)
+        matches = group[group["price_symbol"].eq(ticker)] if ticker else group.iloc[0:0]
+        if len(matches) >= 1:
+            sub_div = [c for c in matches.columns if matches[c].nunique(dropna=True) > 1]
+            if not sub_div:
+                kept.append(matches.groupby("instrument_id", sort=False).first().reset_index())
+                report["resolvidos_por_ticker_cadastro"] += 1
+                continue
+            divergent = sub_div
+        report["excluidos_conflito"] += 1
+        if len(report["amostra_conflitos"]) < sample_size:
+            report["amostra_conflitos"].append({
+                "instrument_id": str(instrument_id),
+                "ticker_cadastro": ticker,
+                "tickers_no_pricereport": sorted({str(x) for x in group["price_symbol"].dropna()}),
+                "registros": int(len(group)),
+                "campos_divergentes": divergent,
+            })
+    resolved = pd.concat([unique_part] + kept, ignore_index=True) if kept else unique_part.copy()
+    resolved = resolved[prices.columns]
+    if resolved["instrument_id"].duplicated().any():
+        raise ValueError("PriceReport: resolução de IDs repetidos inconsistente")
+    print(
+        "    PriceReport IDs repetidos: "
+        f"{report['ids_repetidos']:,} | consolidados={report['consolidados_complementares']:,} | "
+        f"por ticker do cadastro={report['resolvidos_por_ticker_cadastro']:,} | "
+        f"excluídos por conflito={report['excluidos_conflito']:,}"
+    )
+    for item in report["amostra_conflitos"]:
+        print(f"      conflito: {item}")
+    return resolved, report
+
+
+def parse_price_report(path, relevant_instrument_ids=None, expected_symbol_by_id=None):
     """Lê BVBG.086.01 PriceReport retendo somente IDs relevantes.
 
     A matemática e as 14 colunas retornadas são preservadas. A mudança é de
@@ -1526,8 +1588,8 @@ def parse_price_report(path, relevant_instrument_ids=None):
     )
 
     prices.drop_duplicates(inplace=True)
-    if prices["instrument_id"].duplicated().any():
-        raise ValueError("PriceReport com ID duplicado e registros conflitantes")
+    prices, duplicate_report = resolve_price_report_duplicates(prices, expected_symbol_by_id)
+    prices.attrs["price_report_duplicates"] = duplicate_report
     prices.reset_index(drop=True, inplace=True)
     gc.collect()
 
@@ -3015,10 +3077,17 @@ def run_full_pipeline(force=False):
     )
 
     print("\nLendo PriceReport...")
+    expected_symbol_by_id = {
+        **dict(zip(options["underlying_id"].astype(str), options["underlying_ticker"].astype(str))),
+        **dict(zip(options["instrument_id"].astype(str), options["symbol"].astype(str))),
+    }
     prices = parse_price_report(
         price_xml,
         relevant_instrument_ids=relevant_price_ids,
+        expected_symbol_by_id=expected_symbol_by_id,
     )
+    price_duplicates_info = prices.attrs.get("price_report_duplicates", {})
+    del expected_symbol_by_id
     del relevant_price_ids
     gc.collect()
     print(f"    Após PriceReport | {memory_text()}")
@@ -3118,6 +3187,7 @@ def run_full_pipeline(force=False):
         "risk_free_rate_source": rate_info,
         "oi_before_filters": coverage_info,
         "oi_before_filters_by_maturity": coverage_by_maturity_info,
+        "price_report_duplicates": price_duplicates_info,
         "oi_diagnostic": oi_diagnostic,
         "universe_audit": universe_audit,
         "source_sha256": {k: source_hash(v) for k,v in selected_paths.items()},
