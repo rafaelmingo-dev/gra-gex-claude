@@ -1,0 +1,1643 @@
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/README.md GARCH_GEX_Confluencia_V5/README.md
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/README.md	2026-12-18 17:50:14.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/README.md	2026-12-21 12:06:41.645809173 -0300
+@@ -1,55 +1,82 @@
+-# GARCH × GEX — Confluência V4
++# GARCH × GEX — Confluência V5
+ 
+-**Entrega de código revisado; homologação online pendente.** O aplicativo não contém cotações nem resultados históricos fabricados. Não há cache inicial. Os testes em `tests/` utilizam apenas entradas matemáticas e fixtures artificiais explicitamente isoladas; não alimentam o painel. Não confundir aprovação de testes com aprovação da fonte real.
++Painel Streamlit que procura **zonas de interesse** (possíveis suportes e resistências) onde as bandas de volatilidade GARCH(2,2) e as Walls de gamma (GEX) das opções da B3 ficam em níveis de preço próximos.
+ 
+-## Uso (Python 3.11 ou 3.12 recomendado; execução integral ainda não homologada)
++**Estado: código revisado e testado offline; homologação com dados reais pendente.** O painel não contém cotações nem resultados fabricados e não traz cache inicial. Os testes em `tests/` usam só números matemáticos e documentos de protocolo artificiais, isolados do app. Testes aprovados não equivalem a fonte real aprovada.
++
++## O que mudou na V5
++
++1. **GEX alinhado ao período da banda GARCH.** Cada bloco usa todas as opções cujo vencimento cai dentro do mesmo período civil da banda:
++   - **Mensal**: vencimentos até o último dia do mês;
++   - **Semestral**: vencimentos até 30/06 ou 31/12;
++   - **Anual**: vencimentos até 31/12, limitado ao horizonte máximo da base GEX (180 dias). Quando o período passa desse limite, o painel marca **cobertura parcial**.
++
++   A janela é cumulativa e nunca inclui vencimentos anteriores ao início do período. As faixas fixas 30D/90D/180D e o GEX 60D saíram da confluência. A cobertura de OI agora é medida por vencimento dentro da janela.
++2. **Zonas entre períodos (aba "Zonas de interesse").** Bandas GARCH de qualquer período, Walls W1–W3 de cada janela e Gamma Flip do mesmo lado são agrupados quando ficam a até X% do Spot GEX (padrão 1%, ajustável). Uma zona só existe se tiver ao menos **uma banda GARCH e uma Wall do mesmo lado** (Call × bandas superiores, Put × bandas inferiores). Janelas GEX idênticas (por exemplo, em dezembro, mês, semestre e ano terminam todos em 31/12) contam como uma única fonte.
++3. **Leitura pelo preço.** As zonas são ordenadas pela distância do Preço atual. Para cada zona o painel mostra a largura em % e em ATR14 e um risco/retorno de referência: entrada na borda mais próxima, stop na borda oposta ± folga × ATR14, alvo no centro da zona de confluência mais próxima do outro lado do preço.
++
++Detalhes, achados da auditoria e limitações estão em `docs/ANALISE_V5.md` e `CHANGELOG.md`.
++
++## Como usar (Python 3.11 ou 3.12)
+ 
+ ```bash
+ python -m pip install -r requirements.txt
+ streamlit run app.py
+ ```
+ 
+-Abra o painel e clique **Preparar painel agora**. Depois, **Atualizar painel** para renovar B3, GARCH, GEX e eventos; **Atualizar somente cotações** para renovar a distância/posição sem recalcular bandas e Walls na mesma referência estrutural. Após novo fechamento diário, mudança de período ou base vencida, exige atualização integral. A validade da leitura é reavaliada por minuto quando a sessão Streamlit está ativa. Não é feed em tempo real. Sem dados válidos, o painel apresenta N/D/erros e não inventa resultados. A primeira execução precisa de internet e disco/RAM suficientes.
++Na primeira abertura, clique **Preparar painel agora**. Depois:
++- **Atualizar painel**: renova B3, GARCH, GEX e eventos;
++- **Atualizar somente cotações**: renova só a distância do preço às zonas, sem recalcular bandas e Walls.
+ 
+-### Streamlit Community Cloud
++Depois de um novo fechamento diário, de uma mudança de mês ou de base vencida, é preciso a atualização completa. Não é feed em tempo real. Sem dados válidos, o painel mostra N/D e não inventa resultado. A primeira execução precisa de internet.
+ 
+-Faça upload dos arquivos do projeto (não do ZIP interno); main file `app.py`; Python 3.12. O processamento usa subprocesso e lock; a sessão aguarda o cálculo e não há benchmark real do Cloud. Cache e snapshots em disco são locais e podem desaparecer com reinicializações. Para histórico durável, copie `.panel_cache/snapshots/` para armazenamento persistente. Não publique pickle recebido de terceiros: cache local confiável apenas.
+-
+-### Google Colab / Windows
+-
+-No Colab, descompacte o ZIP, entre no diretório e instale `requirements.txt`. Para validar sem interface, execute:
++### Validação sem interface (recomendado antes do primeiro uso)
+ 
+ ```bash
+-python validate_live.py --output .panel_cache/painel_v4.pkl
++python validate_live.py --output .panel_cache/painel_v5.pkl
+ ```
+ 
+-O mesmo comando funciona em terminal Windows com Python instalado (portabilidade não homologada neste ambiente). Para o painel local use `streamlit run app.py`. Não precisa carregar COTAHIST para a confluência.
++Executa o pipeline real (B3, BCB SGS 1178, Yahoo Finance) e termina com código diferente de zero se não conseguir calcular. Revise o resultado, principalmente o layout dos arquivos B3 e as janelas por período.
++
++### GitHub e Streamlit Community Cloud
+ 
+-### Testes e auditoria
++1. Crie um repositório e envie **o conteúdo desta pasta** (não o ZIP). O `.gitignore` já exclui `.panel_cache/`, caches e ambientes virtuais.
++2. No Streamlit Community Cloud: *New app* → escolha o repositório → **Main file path:** `app.py` → em *Advanced settings* selecione **Python 3.12**.
++3. O cálculo pesado roda num subprocesso com lock. No Cloud, o cache e os snapshots ficam em disco local e podem sumir em reinícios. Para histórico durável, copie `.panel_cache/snapshots/` para outro armazenamento.
++4. Não publique arquivos pickle recebidos de terceiros: o cache é local e confiável apenas para a própria instância.
++
++### Testes
+ 
+ ```bash
+ python -m pip install -r requirements-dev.txt
+ python -m pytest -q tests
+-python validate_live.py --output .panel_cache/painel_v4.pkl
+ ```
+ 
+-O último comando executa um pipeline real com novas fontes e falha com código não zero se não conseguir calcular; não gera série simulada. O resultado real ainda precisa ser revisado, inclusive o layout B3 e o multiplicador por série. `docs/AUDITORIA_V4.md` detalha decisões, limites e critérios de homologação. `docs/inventario_funcoes.csv` enumera funções, intervalos e hashes AST, e `docs/V3_para_V4.diff` registra cada alteração. `AUDITORIA_V4.json` contém hashes de arquivos e o estado efetivo dos testes.
+-
+-## Metodologia preservada
++## Metodologia
+ 
+-- GARCH(2,2), retornos logarítmicos ajustados, períodos civis mensal/semestral/anual, ±1,5σ e ±2σ; bandas ancoradas antes do início do período. Ajuste exige convergência e variância estacionária/finita. BTC-USD apenas anual, em USD.
+-- GEX faixas DTE 1–30, 31–60, 61–90, 91–180; 60D não entra na confluência. Call W1/W2/W3 somente bandas superiores; Put W1/W2/W3 somente inferiores. Principal W1; secundária W2/W3. Seleção das Walls e fórmula de confluência preservadas; sem score composto ou sinal de compra/venda.
+-- Spot GEX, preço GARCH e cotação independente não são intercambiáveis. Confluência = |Wall − Banda|/Spot GEX × 100. Distância de mercado = distância do preço independente à zona, normalizada pelo próprio preço.
+-- Selic realizada BCB SGS 1178, taxa efetiva anual convertida em contínua `log1p(taxa/100)`, hipótese de curva plana, não curva DI. Sem taxa observada válida, atualização falha. Carry por paridade/mediana; q=0 somente hipótese identificada quando faltam pares. BSM proxy para exercício antecipado; GEX Calls−Puts não representa posição de dealers.
+-- Descoberta automática a partir das relações ativo/opção do cadastro B3 para tickers compatíveis com ativos à vista. Não inclui indiscriminadamente futuros, índices ou todos os derivativos. Moeda BRL, preço por unidade (PricFctr=1 no ativo e na opção), tipos/estilos reconhecidos, DTE/moneyness, OI positivo e dados válidos. OI retido mínimo de 50% do OI informado antes dos filtros por horizonte; não é limiar estatisticamente calibrado. Sem estimativa de OI ausente. A qualidade legada é dos sobreviventes, não a cobertura global.
+-- Eventos: split/grupamento no período invalida banda até reconciliação; dividendos são contabilizados no diagnóstico e as bandas permanecem nominais. Eventos intradiários ou inconsistências da fonte exigem verificação. Histórico diário precisa ter pregões completos e Adj Close; BVMF do exchange-calendars é aproximação de calendário publicado, não consulta oficial em tempo real.
++- **GARCH(2,2)** com retornos logarítmicos ajustados (10 anos de histórico diário). Bandas ±1,5σ e ±2σ ancoradas no último fechamento antes do início do período civil. O ajuste exige convergência e variância estacionária. BTC-USD só no GARCH anual, em USD.
++- **GEX**: IV e gamma Black-Scholes-Merton por série; Selic realizada (BCB SGS 1178) convertida em taxa contínua, curva plana; carry por paridade put-call. W1 = principal; W2/W3 = secundárias.
++- **Confluência % = |Wall − Banda| ÷ Spot GEX × 100.** A distância de mercado usa uma cotação independente (Yahoo, até 30 min de atraso), normalizada pelo próprio preço.
++- Spot GEX, Preço GARCH e Preço atual são três referências separadas.
++- **Sem score composto e sem sinal de compra/venda.** Gamma Walls como suporte/resistência são uma hipótese: o GEX Calls−Puts é um proxy e não representa a posição real dos dealers. Use as zonas como pontos de atenção e confirme no preço.
++
++## Parâmetros ajustáveis (políticas, não estimativas)
++
++| Parâmetro | Padrão | Onde |
++|---|---|---|
++| Tolerância da zona | 1% do Spot GEX | aba Zonas / `zonas_core.TOLERANCIA_PADRAO_PCT` |
++| Folga do stop | 0,5 × ATR14 | aba Zonas / `zonas_core.STOP_ATR_MULT_PADRAO` |
++| ATR | 14 pregões, média simples do True Range | `confluence_core.ATR_PERIODOS` |
++| Cobertura mínima de OI | 50% | `validation_core.MIN_OI_COVERAGE` |
++| Horizonte máximo da base GEX | 180 dias | `gex_core.MAX_DIAS_ATE_VENCIMENTO` |
++| Validade da cotação | 30 min | `validation_core.QUOTE_MAX_MINUTES` |
+ 
+ ## Backtest prospectivo
+ 
+-A cada atualização estrutural bem-sucedida, a primeira observação válida de cada dia com preço fresco e zona ainda não atingida é gravada em `.panel_cache/snapshots/`. Não se reconstrói a cadeia passada com dados de hoje. Para avaliar janelas reais após acumular snapshots:
++A cada atualização estrutural bem-sucedida, a primeira observação válida do dia é gravada em `.panel_cache/snapshots/`. Na V5, o horizonte de cada observação termina no menor entre o fim do período GARCH e o último vencimento da janela GEX.
+ 
+ ```bash
+ python backtest_core.py --snapshots .panel_cache/snapshots --sessions 10 --out backtest_results.csv
+ ```
+ 
+-Gera resultados por observação e resumos por bloco/camada e rank/lado/banda/faixa de confluência, com comparação pareada de toque da zona, banda e Wall. Só usa janelas completas e posteriores à publicação, exclui eventos/cotações faltantes, não presume trajetória intradiária. As taxas são descritivas, não probabilidade preditiva comprovada. Sem amostras não calcula taxas. A largura da zona e diferenças de distância afetam comparações; ainda faltam controle de dependência, comparação ajustada por distância e validação fora da amostra.
++Sem snapshots reais não há estatística. As taxas são descritivas, não probabilidade preditiva comprovada.
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/app.py GARCH_GEX_Confluencia_V5/app.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/app.py	2026-12-18 17:52:58.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/app.py	2026-12-21 12:05:03.972140030 -0300
+@@ -24,7 +24,7 @@
+ import time
+ MODULE_DIR = Path(__file__).resolve().parent
+ CACHE_DIR = MODULE_DIR / ".panel_cache"
+-CACHE_FILE = CACHE_DIR / "painel_v4.pkl"
++CACHE_FILE = CACHE_DIR / "painel_v5.pkl"
+ WORKER_FILE = MODULE_DIR / "panel_worker.py"
+ 
+ BANDAS_COMPARADAS = [
+@@ -35,7 +35,7 @@
+ ]
+ 
+ st.set_page_config(
+-    page_title="GARCH × GEX — Confluência V4",
++    page_title="GARCH × GEX — Confluência V5",
+     page_icon="📡",
+     layout="wide",
+ )
+@@ -262,6 +262,23 @@
+         return vazio
+ 
+ 
++def fmt_data(v, vazio="N/D"):
++    try:
++        ts = pd.Timestamp(v)
++        if pd.isna(ts):
++            return vazio
++        return ts.strftime("%d/%m/%Y")
++    except Exception:
++        return vazio
++
++
++ROTULO_RADAR = {
++    "Mensal × GEX até fim do mês": "Mensal × GEX do mês",
++    "Semestral × GEX até fim do semestre": "Semestral × GEX do semestre",
++    "Anual × GEX até fim do ano": "Anual × GEX do ano",
++}
++
++
+ def dataframe_display(df):
+     formatos = {}
+ 
+@@ -275,7 +292,7 @@
+ 
+     st.dataframe(
+         df,
+-        use_container_width=True,
++        width="stretch",
+         hide_index=True,
+         column_config=formatos,
+         height=min(820, 38 * (len(df) + 1)),
+@@ -286,9 +303,9 @@
+ # CABEÇALHO
+ # ======================================================================================
+ 
+-st.title("GARCH × GEX — CONFLUÊNCIA V4")
++st.title("GARCH × GEX — CONFLUÊNCIA V5")
+ st.markdown(
+-    '<div class="v3-sub">Radar W1 • Walls W2/W3 • Mensal×30D • Semestral×90D • Semestral×180D • GARCH Mensal/Semestral/Anual</div>',
++    '<div class="v3-sub">Zonas de interesse • Radar W1 • Walls W2/W3 • GARCH Mensal/Semestral/Anual × GEX com vencimento dentro do mesmo período</div>',
+     unsafe_allow_html=True,
+ )
+ 
+@@ -306,7 +323,7 @@
+         atualizar = st.button(
+             "🔄 ATUALIZAR PAINEL",
+             type="primary",
+-            use_container_width=True,
++            width="stretch",
+             key="atualizar_painel",
+         )
+ 
+@@ -413,20 +430,10 @@
+ def bandas_garch_do_periodo(ativo_res, periodo):
+     """Obtém as bandas GARCH já calculadas e armazenadas no payload, sem recalcular o modelo."""
+     periodo = str(periodo).upper()
+-
+-    if periodo == "MENSAL":
+-        bloco = ativo_res.get("blocos", {}).get("Mensal × 30D", {})
+-        return bloco.get("bandas")
+-
+-    if periodo == "SEMESTRAL":
+-        # 90D e 180D usam o mesmo GARCH Semestral. Preferimos 90D e usamos 180D como fallback.
+-        for nome in ("Semestral × 90D", "Semestral × 180D"):
+-            bloco = ativo_res.get("blocos", {}).get(nome, {})
+-            bandas = bloco.get("bandas")
+-            if bandas:
+-                return bandas
+-        return None
+-
++    for cfg in core.BLOCOS_CONFLUENCIA:
++        if cfg["garch_periodo"] == periodo:
++            bloco = ativo_res.get("blocos", {}).get(cfg["bloco"], {})
++            return bloco.get("bandas")
+     return None
+ 
+ 
+@@ -494,11 +501,13 @@
+         mapa[ativo] = {
+             "MENSAL": leitura_garch_puro(ativo_res, "MENSAL"),
+             "SEMESTRAL": leitura_garch_puro(ativo_res, "SEMESTRAL"),
++            "ANUAL": leitura_garch_puro(ativo_res, "ANUAL"),
+         }
+ 
+     for periodo, rotulo in (
+         ("MENSAL", "Mensal"),
+         ("SEMESTRAL", "Semestral"),
++        ("ANUAL", "Anual"),
+     ):
+         saida[f"{rotulo} · Banda"] = saida["Ativo"].map(
+             lambda ativo: mapa.get(ativo, {}).get(periodo, {}).get("banda", "SEM DADOS")
+@@ -522,15 +531,11 @@
+     if df.empty:
+         return df
+ 
+-    cols = [
+-        "Ativo", "Empresa", "Preço atual", "Preço GARCH", "Spot GEX",
+-        "Mensal · Banda", "Mensal · Dist %", "Mensal · Status",
+-        "30D · Principal", "30D · Confluência %", "30D · Dist Preço→Zona %", "30D · Qualidade",
+-        "Semestral · Banda", "Semestral · Dist %", "Semestral · Status",
+-        "90D · Principal", "90D · Confluência %", "90D · Dist Preço→Zona %", "90D · Qualidade",
+-        "180D · Principal", "180D · Confluência %", "180D · Dist Preço→Zona %", "180D · Qualidade",
+-        "Anual · Banda", "Anual · Dist %", "Anual · Status",
+-    ]
++    cols = ["Ativo", "Empresa", "Preço atual", "Preço GARCH", "Spot GEX"]
++    for cfg, rotulo in zip(core.BLOCOS_CONFLUENCIA, ("Mensal", "Semestral", "Anual")):
++        c = cfg["curto"]
++        cols += [f"{rotulo} · Banda", f"{rotulo} · Dist %", f"{rotulo} · Status",
++                 f"{c} · Principal", f"{c} · Confluência %", f"{c} · Dist Preço→Zona %", f"{c} · Qualidade"]
+ 
+     return df[[c for c in cols if c in df.columns]]
+ 
+@@ -691,11 +696,7 @@
+     visual["Ativo"] = base["Ativo"]
+     visual["Preço atual"] = pd.to_numeric(base["Preço atual"], errors="coerce")
+ 
+-    mapa = (
+-        ("30D — Mensal", "30D", "Mensal × 30D"),
+-        ("90D — Semestral", "90D", "Semestral × 90D"),
+-        ("180D — Semestral", "180D", "Semestral × 180D"),
+-    )
++    mapa = tuple((ROTULO_RADAR[cfg["bloco"]], cfg["curto"], cfg["bloco"]) for cfg in core.BLOCOS_CONFLUENCIA)
+ 
+     metricas = pd.DataFrame(index=base.index)
+ 
+@@ -783,11 +784,7 @@
+         st.info("SEM DADOS no Radar W1.")
+         return
+ 
+-    colunas_horizonte = (
+-        "30D — Mensal",
+-        "90D — Semestral",
+-        "180D — Semestral",
+-    )
++    colunas_horizonte = tuple(ROTULO_RADAR[cfg["bloco"]] for cfg in core.BLOCOS_CONFLUENCIA)
+ 
+     linhas_html = []
+ 
+@@ -829,9 +826,7 @@
+           <tr>
+             <th>Ativo</th>
+             <th>Preço atual</th>
+-            <th>30D — Mensal</th>
+-            <th>90D — Semestral</th>
+-            <th>180D — Semestral</th>
++            {''.join(f'<th>{html.escape(c)}</th>' for c in colunas_horizonte)}
+           </tr>
+         </thead>
+         <tbody>
+@@ -959,10 +954,7 @@
+ 
+     cols = [
+         "Ativo", "Empresa", "Preço atual", "Preço GARCH", "Spot GEX",
+-        "30D · Secundária", "30D · Sec %",
+-        "90D · Secundária", "90D · Sec %",
+-        "180D · Secundária", "180D · Sec %",
+-    ]
++    ] + [f"{cfg['curto']} · {sufixo}" for cfg in core.BLOCOS_CONFLUENCIA for sufixo in ("Secundária", "Sec %")]
+ 
+     return df[[c for c in cols if c in df.columns]]
+ 
+@@ -1360,7 +1352,7 @@
+         zipfile.ZIP_DEFLATED,
+     ) as z:
+         z.writestr(
+-            "radar_v4.csv",
++            "radar_v5.csv",
+             radar.to_csv(index=False).encode("utf-8-sig"),
+         )
+ 
+@@ -1409,8 +1401,9 @@
+ # ABAS
+ # ======================================================================================
+ 
+-tab1, tab2, tab3, tab4, tab5 = st.tabs(
++tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs(
+     [
++        "Zonas de interesse",
+         "Radar W1",
+         "Walls W2/W3",
+         "Detalhar ativo",
+@@ -1420,6 +1413,67 @@
+ )
+ 
+ 
++with tab0:
++    import zonas_core as zonas
++
++    st.subheader("Zonas de interesse — GARCH × GEX entre períodos")
++    st.caption(
++        "Cada zona reúne, do mesmo lado, bandas GARCH (Mensal/Semestral/Anual) e Walls GEX "
++        "(Call com bandas superiores, Put com bandas inferiores) que ficam a até a tolerância "
++        "abaixo, medida pelo Spot GEX. Gamma Flip entra como fonte extra quando cabe na zona. "
++        "Ordenação: menor distância do Preço atual até a zona e, em empate, mais fontes. "
++        "Não é sinal de compra/venda: confirme no preço antes de abrir posição."
++    )
++    z1, z2, z3 = st.columns(3)
++    tolerancia = z1.number_input(
++        "Tolerância da zona (% do Spot GEX)", min_value=0.05, max_value=10.0,
++        value=float(zonas.TOLERANCIA_PADRAO_PCT), step=0.05, format="%.2f", key="zona_tol",
++        help="Largura máxima de uma zona. Padrão 1%, o mesmo limiar visual ⭐ CONF <1% do Radar W1.",
++    )
++    stop_mult = z2.number_input(
++        "Folga do stop além da zona (× ATR14)", min_value=0.0, max_value=5.0,
++        value=float(zonas.STOP_ATR_MULT_PADRAO), step=0.1, format="%.1f", key="zona_stop",
++        help="Política ajustável, não calibrada estatisticamente.",
++    )
++    dist_max = z3.number_input(
++        "Mostrar zonas a até X% do preço (0 = todas)", min_value=0.0, max_value=100.0,
++        value=0.0, step=0.5, format="%.1f", key="zona_dist",
++    )
++
++    df_zonas = zonas.dataframe_zonas(resultados, tolerancia, stop_mult)
++    if df_zonas.empty:
++        st.info(
++            "Nenhuma zona com banda GARCH e Wall GEX do mesmo lado dentro da tolerância. "
++            "Isso pode ocorrer por falta de GEX elegível, de banda válida ou porque os níveis estão afastados."
++        )
++    else:
++        if dist_max > 0:
++            df_zonas = df_zonas[pd.to_numeric(df_zonas["Dist Preço→Zona %"], errors="coerce").le(dist_max)]
++        ativos_sel = st.multiselect("Filtrar ativos", sorted(df_zonas["Ativo"].dropna().unique()), key="zona_ativos")
++        if ativos_sel:
++            df_zonas = df_zonas[df_zonas["Ativo"].isin(ativos_sel)]
++        cols_zona = [
++            "Ativo", "Papel da zona", "Preço atual", "Zona inferior", "Zona superior",
++            "Dist Preço→Zona %", "Dist Preço→Zona em ATR", "Fontes", "Períodos GARCH distintos",
++            "Walls", "Tem W1", "Tem Gamma Flip", "Largura zona % Spot", "Largura zona em ATR",
++            "Entrada ref.", "Stop ref.", "Alvo ref.", "Retorno/Risco", "Componentes", "Alvo (zona oposta)",
++        ]
++        st.caption(f"{len(df_zonas)} zona(s).")
++        dataframe_display(df_zonas[[c for c in cols_zona if c in df_zonas.columns]])
++        with st.expander("Todas as colunas das zonas", expanded=False):
++            dataframe_display(df_zonas)
++        st.download_button(
++            "Baixar zonas (CSV)", df_zonas.to_csv(index=False).encode("utf-8-sig"),
++            "zonas_interesse_v5.csv", "text/csv", key="zona_csv",
++        )
++    st.caption(
++        "Entrada ref. = borda da zona mais próxima do preço (ou o preço, se já está dentro). "
++        "Stop ref. = borda oposta ± folga × ATR14 (média simples do True Range de 14 pregões). "
++        "Alvo ref. = centro da zona de confluência mais próxima do outro lado do preço. "
++        "Sem preço atual válido ou sem ATR, os campos ficam vazios."
++    )
++
++
+ with tab1:
+     st.subheader("Radar W1 — visão rápida")
+ 
+@@ -1443,16 +1497,16 @@
+     ):
+         st.caption(
+             "Preserva Banda/Dist/Status do GARCH puro, W1 escolhida, Confluência %, "
+-            "Distância Preço atual→Zona, Qualidade e todos os horizontes 30D/90D/180D."
++            "Distância Preço atual→Zona, Qualidade e os três blocos Mensal/Semestral/Anual."
+         )
+         dataframe_display(
+             tabela_principal(resultados)
+         )
+ 
+     st.download_button(
+-        "Baixar CSVs do painel V4",
++        "Baixar CSVs do painel V5",
+         data=gerar_zip_csv(resultados),
+-        file_name="garch_gex_painel_v3_dados.zip",
++        file_name="garch_gex_painel_v5_dados.zip",
+         mime="application/zip",
+     )
+ 
+@@ -1558,23 +1612,35 @@
+ 
+     st.markdown("#### Período exibido no gráfico e nos detalhes")
+     st.caption(
+-        "Troque aqui entre Mensal × 30D, Semestral × 90D e Semestral × 180D. "
++        "Troque aqui entre os blocos Mensal, Semestral e Anual. Em cada bloco o GEX usa "
++        "somente opções com vencimento dentro do mesmo período da banda GARCH. "
+         "O mapa, Principal W1, Secundária W2/W3 e a tabela de combinações abaixo mudam juntos."
+     )
+ 
+     bloco_nome = st.radio(
+         "Período / bloco",
+-        [
+-            "Mensal × 30D",
+-            "Semestral × 90D",
+-            "Semestral × 180D",
+-        ],
++        list(core.NOMES_BLOCOS),
+         horizontal=True,
+         key="bloco_detalhe_periodo",
+     )
+ 
+     bloco = ativo_res["blocos"][bloco_nome]
+ 
++    janela = bloco.get("janela") or {}
++    if janela:
++        st.caption(
++            f"Período GARCH: {fmt_data(janela.get('periodo_inicio'))} a {fmt_data(janela.get('periodo_fim'))} • "
++            f"GEX: vencimentos de {fmt_data(janela.get('vencimento_inicial'))} a {fmt_data(janela.get('vencimento_final'))} • "
++            f"vencimentos encontrados: {', '.join((bloco.get('metrics') or {}).get('maturities', [])) or 'nenhum'}"
++        )
++        if janela.get("cobertura_parcial"):
++            st.warning(
++                "Cobertura parcial: o período GARCH termina depois do horizonte máximo da base GEX "
++                f"({fmt_data(janela.get('limite_base_gex'))}). Vencimentos posteriores não existem na base."
++            )
++    if bloco.get("motivo_gex_indisponivel"):
++        st.info(f"GEX deste bloco: {bloco['motivo_gex_indisponivel']}")
++
+     st.markdown("#### Mapa de níveis")
+     if (bloco.get("metrics") or {}).get("quality", {}).get("eligible") is not True:
+         st.warning("GEX sem cobertura mínima validada: os níveis eventualmente exibidos são diagnósticos, não uma confluência válida.")
+@@ -1594,7 +1660,7 @@
+             ativo_res,
+             bloco_nome,
+         ),
+-        use_container_width=True,
++        width="stretch",
+         config={
+             "displayModeBar": False,
+             "responsive": True,
+@@ -1664,7 +1730,7 @@
+     anual = ativo_res.get("anual")
+ 
+     st.markdown(
+-        "#### GARCH Anual — sem contraparte GEX"
++        "#### GARCH Anual puro — leitura Banda/Distância/Status (o bloco Anual × GEX está no seletor acima)"
+     )
+ 
+     if anual:
+@@ -1712,16 +1778,17 @@
+ 
+ - **Principal:** somente Call/Put W1.
+ - **Secundária:** somente W2/W3.
+-- **Mensal GARCH × GEX 30D**.
+-- **Semestral GARCH × GEX 90D**.
+-- **Semestral GARCH × GEX 180D**.
++- **Mensal GARCH × GEX com vencimento até o último dia do mês.**
++- **Semestral GARCH × GEX com vencimento até 30/06 ou 31/12.**
++- **Anual GARCH × GEX com vencimento até 31/12**, limitado ao horizonte máximo da base GEX (cobertura parcial sinalizada).
++- A janela GEX é cumulativa: inclui todos os vencimentos dentro do período, e nenhum vencimento anterior ao início do período.
+ - **GARCH puro Mensal/Semestral/Anual:** Banda, Distância e Status usam a leitura original do GARCH em relação ao Preço GARCH.
+ - **Confluência inferior:** Put W1/W2/W3 pode ser comparada somente com -1,5σ e -2σ.
+ - **Confluência superior:** Call W1/W2/W3 pode ser comparada somente com +1,5σ e +2σ.
+ - **Combinações cruzadas inválidas:** Call × banda inferior e Put × banda superior não participam da seleção.
+ - **Banda da confluência:** dentro dos pareamentos direcionais válidos da camada, vence a menor Confluência %. Ela pode ser diferente da banda GARCH mais próxima do preço.
+-- **GARCH Anual:** permanece sem contraparte GEX.
+-- **GEX 60D:** não participa deste painel conjunto.
++- **Zonas de interesse (V5):** níveis do mesmo lado (bandas GARCH de qualquer período + Walls + Gamma Flip) a até a tolerância escolhida, medida pelo Spot GEX, formam uma zona. Só aparecem zonas com pelo menos uma banda GARCH e uma Wall. Ordenadas pela distância do Preço atual.
++- **Risco/retorno de referência:** entrada na borda da zona mais próxima do preço; stop na borda oposta ± múltiplo do ATR14; alvo no centro da zona de confluência mais próxima do outro lado do preço. É geometria, não previsão.
+ - **Confluência GARCH × GEX (%):** `|Wall/Região GEX − Banda GARCH| / Spot GEX × 100`.
+ - **Preço atual:** cotação independente do mercado, usada somente para posição/distância até a zona e para exibição.
+ - **Spot GEX:** permanece referência interna do GEX e denominador da Confluência %.
+@@ -1778,9 +1845,9 @@
+ 
+ 
+ with tab5:
+-    st.subheader('Auditoria dos dados — V4')
++    st.subheader('Auditoria dos dados — V5')
+     st.caption('Cobertura é proporção do OI informado pelo PriceReport antes dos filtros. OI ausente não pode ser estimado. OpnIntrst é quantidade de contratos; o multiplicador monetário por série ainda exige homologação.')
+-    st.warning('GEX líquido é proxy Calls−Puts, não exposição observada dos dealers. Selic plana não é curva DI; carry q=0, quando necessário, é hipótese explícita e não dado observado. Bandas civis GARCH e vencimentos GEX têm datas diferentes.')
++    st.warning('GEX líquido é proxy Calls−Puts, não exposição observada dos dealers. Selic plana não é curva DI; carry q=0, quando necessário, é hipótese explícita e não dado observado. Na V5 a janela GEX cobre os vencimentos dentro do período civil da banda; a data do vencimento e o fim do período ainda podem diferir em dias.')
+     meta = payload.get('gex_metadata', {})
+     st.write('Fonte e referência da taxa de juros:')
+     st.json(meta.get('risk_free_rate_source', {}))
+@@ -1793,13 +1860,13 @@
+         for block,data in res.get('blocos',{}).items():
+             q=(data.get('metrics') or {}).get('quality',{})
+             bands=data.get('bandas') or {}
+-            rows.append({'Ativo':asset,'Bloco':block,'GARCH válido':bool(bands),'GARCH início':str(bands.get('periodo_inicio','N/D')),'GARCH fim':str(bands.get('periodo_fim','N/D')),'Eventos societários':str(bands.get('eventos_periodo',{})),'OI antes':q.get('oi_before_filters'),'OI retido %':q.get('oi_retained_pct'),'OI com hipótese q=0 %':q.get('q_zero_oi_share_pct'),'GEX elegível':q.get('eligible',False),'Qualidade sobreviventes':q.get('label','N/D'),'Confluência disponível':data.get('principal') is not None or data.get('secundaria') is not None,'Cotação válida':quote_valid(res.get('Preço atual'),res.get('Momento preço atual')),'Cotação horário':str(res.get('Momento preço atual')),'Última registrada':res.get('Última cotação registrada'),'Último horário registrado':str(res.get('Horário última cotação registrada','')),'Erro GARCH':str(res.get('erros_garch',{}).get(data['config']['garch_periodo']) or '')})
++            rows.append({'Ativo':asset,'Bloco':block,'GARCH válido':bool(bands),'GARCH início':str(bands.get('periodo_inicio','N/D')),'GARCH fim':str(bands.get('periodo_fim','N/D')),'Eventos societários':str(bands.get('eventos_periodo',{})),'OI antes':q.get('oi_before_filters'),'OI retido %':q.get('oi_retained_pct'),'OI com hipótese q=0 %':q.get('q_zero_oi_share_pct'),'GEX elegível':q.get('eligible',False),'Qualidade sobreviventes':q.get('label','N/D'),'Confluência disponível':data.get('principal') is not None or data.get('secundaria') is not None,'Cotação válida':quote_valid(res.get('Preço atual'),res.get('Momento preço atual')),'Cotação horário':str(res.get('Momento preço atual')),'Última registrada':res.get('Última cotação registrada'),'Último horário registrado':str(res.get('Horário última cotação registrada','')),'GEX vencimentos':', '.join((data.get('metrics') or {}).get('maturities',[])),'GEX janela':f"{fmt_data((data.get('janela') or {}).get('vencimento_inicial'))} a {fmt_data((data.get('janela') or {}).get('vencimento_final'))}",'Cobertura parcial do período':(data.get('janela') or {}).get('cobertura_parcial'),'Motivo GEX indisponível':data.get('motivo_gex_indisponivel') or '','ATR14':(res.get('atr') or {}).get('atr'),'Erro GARCH':str(res.get('erros_garch',{}).get(data['config']['garch_periodo']) or '')})
+     audit=pd.DataFrame(rows)
+-    st.dataframe(audit, hide_index=True, use_container_width=True)
+-    st.download_button('Exportar auditoria CSV',audit.to_csv(index=False).encode('utf-8-sig'),'auditoria_dados_v4.csv','text/csv')
++    st.dataframe(audit, hide_index=True, width="stretch")
++    st.download_button('Exportar auditoria CSV',audit.to_csv(index=False).encode('utf-8-sig'),'auditoria_dados_v5.csv','text/csv')
+     st.write("Funil de séries por ativo e horizonte (motivos podem se sobrepor):")
+     funnel=pd.DataFrame.from_dict(meta.get("universe_audit",{}),orient="index")
+-    st.dataframe(funnel,use_container_width=True)
++    st.dataframe(funnel,width="stretch")
+     st.write('Universo descoberto e exclusões:')
+     st.json(payload.get('universe',{}))
+     st.caption('Backtest prospectivo: snapshots reais em .panel_cache/snapshots (retenção depende do ambiente; Cloud pode apagar disco). Não há estatísticas fabricadas.')
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/backtest_core.py GARCH_GEX_Confluencia_V5/backtest_core.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/backtest_core.py	2026-12-18 17:48:12.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/backtest_core.py	2026-12-21 12:01:16.475647656 -0300
+@@ -11,7 +11,6 @@
+ from validation_core import calendar, completed_session, TZ, quote_valid
+ from cache_manager import atomic_bytes
+ 
+-DTE_MAX = {'30 dias':30,'90 dias':90,'180 dias':180}
+ 
+ 
+ def archive_snapshot(payload, folder):
+@@ -31,7 +30,7 @@
+                 low,high=float(item['Zona inferior']),float(item['Zona superior'])
+                 if low <= price <= high:
+                     continue # already reached before observation begins
+-                last=min(pd.Timestamp(bands['periodo_fim']),pd.Timestamp(payload['gex_reference_date'])+pd.Timedelta(days=DTE_MAX[data['config']['gex_horizonte']]))
++                last=min(pd.Timestamp(bands['periodo_fim']),pd.Timestamp(data['janela']['vencimento_final']))  # V5: janela GEX por período
+                 rows.append({'asset':asset,'block':block,'layer':layer,'wall':item['Wall/Região GEX'],'rank':int(item['Rank Wall']),'side':item['Wall/Região GEX'].split()[0],'band':item['Banda GARCH'],'wall_price':float(item['Nível Wall/Região']),'band_price':float(item['Nível banda']),'low':low,'high':high,'price':float(price),'confluence_pct':float(item['Diferença Wall↔Banda %']),'until':last.date().isoformat(),'quote_time':str(res.get('Momento preço atual'))})
+     snapshot={'schema':1,'published':published.isoformat(),'gex_reference':str(payload['gex_reference_date']),'garch_reference':str(payload['garch_data_reference']),'core_hashes':payload['core_hashes'],'source_hashes':payload.get('gex_metadata',{}).get('source_sha256',{}),'rows':rows}
+     # First published observation per local day, no hindsight selection within day.
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/cache_manager.py GARCH_GEX_Confluencia_V5/cache_manager.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/cache_manager.py	2026-12-18 17:50:54.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/cache_manager.py	2026-12-21 12:01:16.475058777 -0300
+@@ -8,12 +8,13 @@
+ import pandas as pd
+ from filelock import FileLock
+ 
+-CACHE_SCHEMA = 5
+-PROJECT_VERSION = 'GARCH × GEX — CONFLUÊNCIA V4'
++CACHE_SCHEMA = 6
++PROJECT_VERSION = 'GARCH × GEX — CONFLUÊNCIA V5'
+ MODULE_DIR = Path(__file__).resolve().parent
+ CACHE_DIR = MODULE_DIR / '.panel_cache'
+ LOCK_PATH = CACHE_DIR / 'worker.lock'
+-CORE_FILES = ('gex_core.py','garch_core.py','confluence_core.py','panel_worker.py','validation_core.py','market_data.py','cache_manager.py','backtest_core.py','universe_core.py')
++BLOCOS_ESPERADOS = {'Mensal × GEX até fim do mês','Semestral × GEX até fim do semestre','Anual × GEX até fim do ano'}
++CORE_FILES = ('gex_core.py','garch_core.py','confluence_core.py','panel_worker.py','validation_core.py','market_data.py','cache_manager.py','backtest_core.py','universe_core.py','zonas_core.py')
+ 
+ def hashes(root=MODULE_DIR):
+     return {n: hashlib.sha256((root/n).read_bytes()).hexdigest() for n in CORE_FILES}
+@@ -28,7 +29,7 @@
+         if pd.isna(pd.Timestamp(payload[key])):
+             raise ValueError(f'{key} ausente')
+     for asset, res in results.items():
+-        if asset != res.get('Ativo') or set(res.get('blocos',{})) != {'Mensal × 30D','Semestral × 90D','Semestral × 180D'}:
++        if asset != res.get('Ativo') or set(res.get('blocos',{})) != BLOCOS_ESPERADOS:
+             raise ValueError(f'resultado inconsistente: {asset}')
+         for name, block in res['blocos'].items():
+             for layer,ranks in (('principal',{1}),('secundaria',{2,3})):
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/confluence_core.py GARCH_GEX_Confluencia_V5/confluence_core.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/confluence_core.py	2026-12-18 17:48:12.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/confluence_core.py	2026-12-21 12:06:00.661807708 -0300
+@@ -11,23 +11,24 @@
+ import gex_core as gex
+ 
+ # ======================================================================================
+-# GARCH × GEX — NÚCLEO DO PAINEL V3
++# GARCH × GEX — NÚCLEO DO PAINEL V5
+ # ======================================================================================
+-# Regras preservadas da V3 validada:
+-#   GARCH Mensal    × GEX 30D
+-#   GARCH Semestral × GEX 90D
+-#   GARCH Semestral × GEX 180D
+-#   GARCH Anual     = sozinho
+-#   GEX 60D         = fora do cruzamento
++# V5 (alteração solicitada): o GEX de cada bloco usa TODAS as séries cujo
++# vencimento cai dentro do mesmo período civil da banda GARCH (janela cumulativa):
++#   GARCH Mensal    × GEX com vencimento até o último dia do mês
++#   GARCH Semestral × GEX com vencimento até 30/06 ou 31/12
++#   GARCH Anual     × GEX com vencimento até 31/12 (limitado ao máximo de
++#                     MAX_DIAS_ATE_VENCIMENTO da base; cobertura parcial sinalizada)
++# Vencimentos anteriores ao início do período (base GEX do mês anterior) não entram.
+ #
++# Regras preservadas da V3/V4:
+ # Principal   = somente W1
+ # Secundária  = somente W2/W3
+ # Confluência inferior = Put W1/W2/W3 × bandas inferiores (-1,5σ / -2σ)
+ # Confluência superior = Call W1/W2/W3 × bandas superiores (+1,5σ / +2σ)
+ # Combinações cruzadas Call×banda inferior e Put×banda superior são inválidas.
+-# Sem score composto.
+-# Sem limiar forte/fraca.
+-# Sem sinal de compra/venda.
++# Confluência % = |Wall − Banda| / Spot GEX × 100.
++# Sem score composto. Sem sinal de compra/venda.
+ # ======================================================================================
+ 
+ BANDAS_COMPARADAS = [
+@@ -48,25 +49,24 @@
+ )
+ 
+ BLOCOS_CONFLUENCIA = [
+-    {"bloco": "Mensal × 30D", "garch_periodo": "MENSAL", "gex_horizonte": "30 dias"},
+-    {"bloco": "Semestral × 90D", "garch_periodo": "SEMESTRAL", "gex_horizonte": "90 dias"},
+-    {"bloco": "Semestral × 180D", "garch_periodo": "SEMESTRAL", "gex_horizonte": "180 dias"},
++    {"bloco": "Mensal × GEX até fim do mês", "garch_periodo": "MENSAL", "gex_horizonte": "Vencimentos até o fim do mês", "curto": "Mês"},
++    {"bloco": "Semestral × GEX até fim do semestre", "garch_periodo": "SEMESTRAL", "gex_horizonte": "Vencimentos até o fim do semestre", "curto": "Semestre"},
++    {"bloco": "Anual × GEX até fim do ano", "garch_periodo": "ANUAL", "gex_horizonte": "Vencimentos até o fim do ano", "curto": "Ano"},
+ ]
++NOMES_BLOCOS = tuple(b["bloco"] for b in BLOCOS_CONFLUENCIA)
+ 
+ INCLUIR_BTC_ANUAL = True
+ 
+ 
+ def validar_configuracao() -> None:
+     esperado = [
+-        ("Mensal × 30D", "MENSAL", "30 dias"),
+-        ("Semestral × 90D", "SEMESTRAL", "90 dias"),
+-        ("Semestral × 180D", "SEMESTRAL", "180 dias"),
++        ("Mensal × GEX até fim do mês", "MENSAL"),
++        ("Semestral × GEX até fim do semestre", "SEMESTRAL"),
++        ("Anual × GEX até fim do ano", "ANUAL"),
+     ]
+-    atual = [(b["bloco"], b["garch_periodo"], b["gex_horizonte"]) for b in BLOCOS_CONFLUENCIA]
++    atual = [(b["bloco"], b["garch_periodo"]) for b in BLOCOS_CONFLUENCIA]
+     if atual != esperado:
+         raise RuntimeError("Configuração GARCH × GEX foi alterada indevidamente.")
+-    if any(b["gex_horizonte"] == "60 dias" for b in BLOCOS_CONFLUENCIA):
+-        raise RuntimeError("GEX 60D não deve participar do cruzamento V3.")
+ 
+     if BANDAS_INFERIORES != (
+         ("-1,5σ", "menos_15"),
+@@ -84,6 +84,32 @@
+ validar_configuracao()
+ 
+ 
++def janela_gex_periodo(garch_periodo: str, gex_reference_date: Any, garch_data_reference: Any) -> dict[str, Any]:
++    """Janela de vencimentos do GEX alinhada ao período civil da banda GARCH.
++
++    - início: dia seguinte à data-base GEX, nunca antes do início do período;
++    - fim: último dia do período, limitado ao horizonte máximo da base GEX;
++    - cobertura_parcial: True quando o período termina depois do horizonte máximo.
++    """
++    ref = pd.Timestamp(gex_reference_date).normalize()
++    inicio_periodo = garch.inicio_periodo(garch_periodo, garch_data_reference)
++    fim_periodo = garch.fim_periodo(garch_periodo, inicio_periodo)
++    limite_base = ref + pd.Timedelta(days=int(gex.MAX_DIAS_ATE_VENCIMENTO))
++    venc_inicio = max(ref + pd.Timedelta(days=1), inicio_periodo)
++    venc_fim = min(fim_periodo, limite_base)
++    return {
++        "periodo": str(garch_periodo).upper(),
++        "periodo_inicio": inicio_periodo,
++        "periodo_fim": fim_periodo,
++        "gex_data_base": ref,
++        "vencimento_inicial": venc_inicio,
++        "vencimento_final": venc_fim,
++        "limite_base_gex": limite_base,
++        "cobertura_parcial": bool(fim_periodo > limite_base),
++        "janela_vazia": bool(venc_fim < venc_inicio),
++    }
++
++
+ def numero_seguro(valor: Any) -> float:
+     try:
+         x = float(valor)
+@@ -517,6 +543,36 @@
+     }
+ 
+ 
++ATR_PERIODOS = 14
++
++
++def calcular_atr(historico: pd.DataFrame, periodos: int = ATR_PERIODOS) -> dict[str, Any]:
++    """ATR simples (média aritmética do True Range) dos últimos `periodos` pregões.
++
++    True Range = max(High−Low, |High−Close anterior|, |Low−Close anterior|),
++    calculado sobre o OHLC diário já validado (pregões completos, sem lacunas).
++    Exige periodos+1 observações; caso contrário retorna NaN (nada é estimado).
++    """
++    vazio = {"atr": np.nan, "atr_periodos": int(periodos), "atr_data": None, "atr_metodo": "SMA do True Range"}
++    if not isinstance(historico, pd.DataFrame) or len(historico) < periodos + 1:
++        return vazio
++    try:
++        high = pd.to_numeric(historico["High"], errors="coerce")
++        low = pd.to_numeric(historico["Low"], errors="coerce")
++        close = pd.to_numeric(historico["Close"], errors="coerce")
++    except KeyError:
++        return vazio
++    prev = close.shift(1)
++    tr = pd.concat([(high - low), (high - prev).abs(), (low - prev).abs()], axis=1).max(axis=1, skipna=False)
++    ultimos = tr.iloc[-periodos:]
++    if len(ultimos) < periodos or not np.all(np.isfinite(ultimos.to_numpy(dtype=float))):
++        return vazio
++    atr = float(ultimos.mean())
++    if not np.isfinite(atr) or atr <= 0:
++        return vazio
++    return {"atr": atr, "atr_periodos": int(periodos), "atr_data": str(pd.Timestamp(historico.index[-1]).date()), "atr_metodo": "SMA do True Range"}
++
++
+ def calcular_garch_ativo(ativo: str, data_referencia: pd.Timestamp | None = None) -> dict[str, Any]:
+     """Executa o mesmo motor GARCH para um ativo, sem Streamlit."""
+     if data_referencia is None:
+@@ -547,6 +603,7 @@
+     return {
+         "ok": any(b is not None for b in bandas.values()),
+         "historico": {"fonte":"Yahoo Finance OHLC diário", "observacoes":len(historico), "inicio":str(historico.index[0]), "fim":str(historico.index[-1]), "sha256_hash_pandas":__import__("hashlib").sha256(pd.util.hash_pandas_object(historico,index=True).to_numpy().tobytes()).hexdigest()} if isinstance(historico,pd.DataFrame) and not historico.empty else {},
++        "atr": calcular_atr(historico),
+         "preco": float(preco_atual),
+         "intervalo": intervalo,
+         "momento": momento,
+@@ -565,6 +622,83 @@
+     }
+ 
+ 
++def _campos_janela(janela: dict[str, Any]) -> dict[str, Any]:
++    return {
++        "GEX vencimento inicial": pd.Timestamp(janela["vencimento_inicial"]).date().isoformat(),
++        "GEX vencimento final": pd.Timestamp(janela["vencimento_final"]).date().isoformat(),
++        "GEX cobertura parcial do período": bool(janela["cobertura_parcial"]),
++    }
++
++
++def niveis_estruturais_ativo(ativo_resultado: dict[str, Any]) -> list[dict[str, Any]]:
++    """Lista todos os níveis estruturais válidos do ativo (insumo das zonas, item 2).
++
++    Somente dados já calculados: 4 bandas GARCH de cada período com banda válida,
++    Call/Put W1–W3 e Gamma Flip de cada bloco com GEX elegível. Nenhum nível é criado.
++    """
++    niveis: list[dict[str, Any]] = []
++    # Janelas GEX idênticas (ex.: em dezembro, mês/semestre/ano terminam em 31/12)
++    # são a MESMA cadeia de opções: suas Walls/Flip entram uma única vez.
++    grupos_janela: dict[Any, list[str]] = {}
++    primeiro_da_janela: dict[str, bool] = {}
++    for bloco_cfg in BLOCOS_CONFLUENCIA:
++        j = ((ativo_resultado.get("blocos") or {}).get(bloco_cfg["bloco"]) or {}).get("janela") or {}
++        chave = (str(j.get("vencimento_inicial")), str(j.get("vencimento_final"))) if j else bloco_cfg["bloco"]
++        primeiro_da_janela[bloco_cfg["bloco"]] = chave not in grupos_janela
++        grupos_janela.setdefault(chave, []).append(bloco_cfg["curto"])
++    rotulo_janela = {}
++    for bloco_cfg in BLOCOS_CONFLUENCIA:
++        j = ((ativo_resultado.get("blocos") or {}).get(bloco_cfg["bloco"]) or {}).get("janela") or {}
++        chave = (str(j.get("vencimento_inicial")), str(j.get("vencimento_final"))) if j else bloco_cfg["bloco"]
++        rotulo_janela[bloco_cfg["bloco"]] = "=".join(grupos_janela[chave])
++
++    for bloco_cfg in BLOCOS_CONFLUENCIA:
++        nome = bloco_cfg["bloco"]
++        curto = rotulo_janela[nome]
++        periodo = bloco_cfg["garch_periodo"]
++        bloco = (ativo_resultado.get("blocos") or {}).get(nome) or {}
++        bandas = bloco.get("bandas")
++        if bandas:
++            for rotulo, chave in BANDAS_COMPARADAS:
++                nivel = numero_seguro(bandas.get(chave))
++                if np.isfinite(nivel) and nivel > 0:
++                    niveis.append({
++                        "tipo": "GARCH",
++                        "lado": "superior" if rotulo.startswith("+") else "inferior",
++                        "rotulo": f"GARCH {periodo.capitalize()} {rotulo}",
++                        "periodo": periodo,
++                        "bloco": nome,
++                        "rank": None,
++                        "nivel": float(nivel),
++                        "sigma_periodo": numero_seguro(bandas.get("sigma")),
++                    })
++        metrics = bloco.get("metrics")
++        if metrics and (metrics.get("quality") or {}).get("eligible") is True and primeiro_da_janela[nome]:
++            for wall in lista_walls(metrics):
++                niveis.append({
++                    "tipo": "WALL",
++                    "lado": "superior" if wall["lado"] == "Call" else "inferior",
++                    "rotulo": f"{wall['rotulo']} ({curto})",
++                    "periodo": curto,
++                    "bloco": nome,
++                    "rank": int(wall["rank"]),
++                    "nivel": float(wall["strike"]),
++                    "share_pct": wall.get("share_pct"),
++                })
++            flip = numero_seguro(metrics.get("gamma_flip"))
++            if np.isfinite(flip) and flip > 0:
++                niveis.append({
++                    "tipo": "FLIP",
++                    "lado": "neutro",
++                    "rotulo": f"Gamma Flip ({curto})",
++                    "periodo": curto,
++                    "bloco": nome,
++                    "rank": None,
++                    "nivel": float(flip),
++                })
++    return niveis
++
++
+ def calcular_confluencia_ativo(
+     ativo: str,
+     garch_resultado: dict[str, Any],
+@@ -572,14 +706,17 @@
+     preco_atual: float = np.nan,
+     fonte_preco_atual: str | None = None,
+     momento_preco_atual: Any = pd.NaT,
++    garch_data_reference: Any = None,
+ ) -> dict[str, Any]:
+-    """Calcula a V3 de um único ativo B3.
++    """Calcula a V5 de um único ativo B3.
+ 
+     Três referências de preço ficam deliberadamente separadas:
+     - Preço atual: cotação independente usada somente para distância/posição da zona;
+     - Preço GARCH: cotação usada pela leitura do motor GARCH;
+     - Spot GEX: referência interna da base GEX e denominador da confluência estrutural.
+     """
++    if garch_data_reference is None:
++        garch_data_reference = garch.agora_local().normalize()
+     preco_garch = numero_seguro(garch_resultado.get("preco"))
+     preco_atual = numero_seguro(preco_atual)
+ 
+@@ -597,9 +734,23 @@
+         "blocos": {},
+     }
+ 
++    janelas = {
++        b["bloco"]: janela_gex_periodo(b["garch_periodo"], gex_reference_date, garch_data_reference)
++        for b in BLOCOS_CONFLUENCIA
++    }
++    metricas_bloco = {}
++    for b in BLOCOS_CONFLUENCIA:
++        j = janelas[b["bloco"]]
++        if j["janela_vazia"]:
++            metricas_bloco[b["bloco"]] = None
++            continue
++        _, metricas_bloco[b["bloco"]] = gex.get_metrics_window(
++            ativo, b["bloco"], j["vencimento_inicial"], j["vencimento_final"]
++        )
++
+     spot_ref = np.nan
+-    for h in ("30 dias", "90 dias", "180 dias"):
+-        _, m = gex.get_metrics(ativo, h)
++    for b in BLOCOS_CONFLUENCIA:
++        m = metricas_bloco.get(b["bloco"])
+         if m is not None and np.isfinite(numero_seguro(m.get("spot"))):
+             spot_ref = numero_seguro(m.get("spot"))
+             break
+@@ -613,35 +764,34 @@
+ 
+     for bloco in BLOCOS_CONFLUENCIA:
+         bandas = garch_resultado.get("bandas", {}).get(bloco["garch_periodo"])
+-        _, metrics = gex.get_metrics(ativo, bloco["gex_horizonte"])
++        metrics = metricas_bloco.get(bloco["bloco"])
++        janela = janelas[bloco["bloco"]]
++        campos = _campos_janela(janela)
+ 
+         regs_p, comps_p = comparar_bandas_regioes_v3(
+-            ativo,
+-            bloco,
+-            bandas,
+-            metrics,
+-            preco_garch,
+-            preco_atual,
+-            fonte_preco_atual,
+-            momento_preco_atual,
+-            "PRINCIPAL W1",
+-            {1},
++            ativo, bloco, bandas, metrics, preco_garch, preco_atual,
++            fonte_preco_atual, momento_preco_atual, "PRINCIPAL W1", {1},
+         )
+         regs_s, comps_s = comparar_bandas_regioes_v3(
+-            ativo,
+-            bloco,
+-            bandas,
+-            metrics,
+-            preco_garch,
+-            preco_atual,
+-            fonte_preco_atual,
+-            momento_preco_atual,
+-            "SECUNDÁRIA W2/W3",
+-            {2, 3},
++            ativo, bloco, bandas, metrics, preco_garch, preco_atual,
++            fonte_preco_atual, momento_preco_atual, "SECUNDÁRIA W2/W3", {2, 3},
+         )
++        for item in regs_p + comps_p + regs_s + comps_s:
++            item.update(campos)
++
++        if janela["janela_vazia"]:
++            motivo_gex = "Sem vencimentos de opções dentro do período (janela vazia)."
++        elif metrics is None:
++            motivo_gex = "Nenhuma série com IV/Gamma válidos vence dentro do período."
++        elif (metrics.get("quality") or {}).get("eligible") is not True:
++            motivo_gex = "Cobertura de OI abaixo do mínimo ou sem OI informado na janela."
++        else:
++            motivo_gex = None
+ 
+         retorno["blocos"][bloco["bloco"]] = {
+             "config": bloco,
++            "janela": janela,
++            "motivo_gex_indisponivel": motivo_gex,
+             "bandas": bandas,
+             "metrics": metrics,
+             "regioes_principal": regs_p,
+@@ -653,12 +803,14 @@
+         }
+ 
+     retorno["historico_garch"] = garch_resultado.get("historico", {})
++    retorno["atr"] = garch_resultado.get("atr") or {"atr": np.nan}
+     retorno["bandas_garch"] = garch_resultado.get("bandas", {})
+     retorno["erros_garch"] = garch_resultado.get("erros", {})
+     retorno["anual"] = resultado_anual_garch(
+         preco_garch,
+         garch_resultado.get("bandas", {}).get("ANUAL"),
+     )
++    retorno["niveis"] = niveis_estruturais_ativo(retorno)
+     return retorno
+ 
+ 
+@@ -678,11 +830,7 @@
+         "Spot GEX": ativo_resultado.get("Spot GEX", np.nan),
+     }
+ 
+-    mapa = [
+-        ("30D", "Mensal × 30D"),
+-        ("90D", "Semestral × 90D"),
+-        ("180D", "Semestral × 180D"),
+-    ]
++    mapa = [(b["curto"], b["bloco"]) for b in BLOCOS_CONFLUENCIA]
+ 
+     for curto, nome in mapa:
+         bloco = ativo_resultado["blocos"].get(nome, {})
+@@ -710,11 +858,7 @@
+     row["Anual · Status"] = anual["status"] if anual else "SEM DADOS"
+ 
+     # Apenas ordenação relativa do painel: menor principal disponível.
+-    principais = [
+-        row.get("30D · Confluência %"),
+-        row.get("90D · Confluência %"),
+-        row.get("180D · Confluência %"),
+-    ]
++    principais = [row.get(f"{b['curto']} · Confluência %") for b in BLOCOS_CONFLUENCIA]
+     principais = [x for x in principais if np.isfinite(numero_seguro(x))]
+     row["_ordem_principal"] = min(principais) if principais else np.nan
+     return row
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/gex_core.py GARCH_GEX_Confluencia_V5/gex_core.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/gex_core.py	2026-12-18 17:48:12.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/gex_core.py	2026-12-21 11:59:26.841793623 -0300
+@@ -1869,6 +1869,8 @@
+     oi_mask = merged["calendar_days"].between(1, MAX_DIAS_ATE_VENCIMENTO) & merged["open_interest"].gt(0) & np.isfinite(merged["open_interest"])
+     merged["dte_bucket"] = pd.cut(merged["calendar_days"], bins=[0,30,60,90,180], labels=["30 dias","60 dias","90 dias","180 dias"])
+     coverage = merged.loc[oi_mask].groupby(["underlying_ticker","dte_bucket"], observed=True)["open_interest"].sum()
++    # V5: mesmo denominador, porém por vencimento, para janelas "até o fim do período GARCH".
++    coverage_by_maturity = merged.loc[oi_mask].groupby(["underlying_ticker","maturity_date"])["open_interest"].sum()
+     oi_checks = merged.loc[oi_mask & merged["option_traded_quantity"].gt(0) & merged["option_average_price"].gt(0) & merged["option_financial_volume"].gt(0)]
+     ratios = oi_checks["option_financial_volume"] / (oi_checks["option_traded_quantity"] * oi_checks["option_average_price"])
+     oi_diagnostic = {"sample_count": int(len(ratios)), "median_financial_to_qty_price": float(ratios.median()) if len(ratios) else None, "status": "OpnIntrst = quantidade de contratos em aberto (BVBG.086, campo 5.4). Multiplicador financeiro não homologado; razão de volume é apenas diagnóstico"}
+@@ -1941,6 +1943,7 @@
+ 
+     usable = usable.loc[usable["business_days"].gt(0)].copy()
+     usable.attrs["oi_before_filters"] = {f"{asset}|{bucket}": float(v) for (asset,bucket),v in coverage.items()}
++    usable.attrs["oi_before_filters_by_maturity"] = {f"{asset}|{pd.Timestamp(maturity).date().isoformat()}": float(v) for (asset,maturity),v in coverage_by_maturity.items()}
+     usable.attrs["oi_diagnostic"] = oi_diagnostic
+     usable.attrs["universe_audit"] = universe_audit
+     return usable
+@@ -3068,6 +3071,7 @@
+     rate_info = selic_for_date(selected_date)
+     TAXA_LIVRE_RISCO_ANUAL = rate_info["continuous_rate"]
+     coverage_info = market_base.attrs.get("oi_before_filters", {})
++    coverage_by_maturity_info = market_base.attrs.get("oi_before_filters_by_maturity", {})
+     oi_diagnostic = market_base.attrs.get("oi_diagnostic", {})
+     universe_audit = market_base.attrs.get("universe_audit", {})
+     ATIVOS_PILOTO = sorted(market_base["underlying_ticker"].unique())
+@@ -3113,6 +3117,7 @@
+         "risk_free_rate_assumption": TAXA_LIVRE_RISCO_ANUAL,
+         "risk_free_rate_source": rate_info,
+         "oi_before_filters": coverage_info,
++        "oi_before_filters_by_maturity": coverage_by_maturity_info,
+         "oi_diagnostic": oi_diagnostic,
+         "universe_audit": universe_audit,
+         "source_sha256": {k: source_hash(v) for k,v in selected_paths.items()},
+@@ -4650,6 +4655,78 @@
+     return metrics_cache[key]
+ 
+ 
++# ======================================================================================
++# V5 — JANELAS GEX POR VENCIMENTO ALINHADAS AO PERÍODO GARCH
++# ======================================================================================
++# A janela é definida por datas de vencimento [vencimento_inicial, vencimento_final],
++# cumulativa (todas as séries que vencem dentro do período civil da banda GARCH).
++# Seleção de Walls, Gamma, Flip e qualidade usam exatamente as mesmas funções
++# do recorte legado; só muda quais séries entram na cadeia.
++
++def filter_asset_window(asset, maturity_start, maturity_end):
++    start = pd.Timestamp(maturity_start).normalize()
++    end = pd.Timestamp(maturity_end).normalize()
++    if gex_series.empty:
++        return gex_series.copy()
++    frame = gex_series[gex_series["underlying_ticker"].eq(asset)]
++    mat = pd.to_datetime(frame["maturity_date"], errors="coerce").dt.normalize()
++    return frame[mat.between(start, end, inclusive="both")].copy()
++
++
++def oi_before_filters_window(asset, maturity_start, maturity_end):
++    """Soma o OI informado antes dos filtros para os vencimentos da janela.
++
++    Retorna None quando o metadado por vencimento não existe (base antiga) ou
++    quando não há OI informado na janela. Nenhum valor é estimado.
++    """
++    table = (metadata or {}).get("oi_before_filters_by_maturity")
++    if not isinstance(table, dict):
++        return None
++    start = pd.Timestamp(maturity_start).normalize()
++    end = pd.Timestamp(maturity_end).normalize()
++    total = 0.0
++    found = False
++    prefix = f"{asset}|"
++    for key, value in table.items():
++        if not str(key).startswith(prefix):
++            continue
++        try:
++            maturity = pd.Timestamp(str(key)[len(prefix):]).normalize()
++            oi = float(value)
++        except (ValueError, TypeError):
++            continue
++        if start <= maturity <= end and math.isfinite(oi) and oi > 0:
++            total += oi
++            found = True
++    return total if found else None
++
++
++def get_metrics_window(asset, window_label, maturity_start, maturity_end):
++    start = pd.Timestamp(maturity_start).normalize()
++    end = pd.Timestamp(maturity_end).normalize()
++    key = (asset, "JANELA", str(window_label), start.date().isoformat(), end.date().isoformat())
++    if key not in metrics_cache:
++        if end < start:
++            chain = gex_series.iloc[0:0].copy() if not gex_series.empty else pd.DataFrame()
++            m = None
++        else:
++            chain = filter_asset_window(asset, start, end)
++            m = calculate_metrics(chain)
++        if m is not None:
++            denominator = oi_before_filters_window(asset, start, end)
++            coverage = m["open_interest"] / denominator if denominator and denominator > 0 else None
++            m["quality"].update({
++                "oi_before_filters": denominator,
++                "oi_retained_pct": 100 * coverage if coverage is not None else None,
++                "eligible": coverage is not None and MIN_OI_COVERAGE <= coverage <= 1.000001,
++            })
++            m["maturities"] = sorted(
++                pd.to_datetime(chain["maturity_date"], errors="coerce").dropna().dt.date.astype(str).unique().tolist()
++            )
++        metrics_cache[key] = (chain, m)
++    return metrics_cache[key]
++
++
+ def summary_for_horizon(
+     horizon_label,
+ ):
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/panel_worker.py GARCH_GEX_Confluencia_V5/panel_worker.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/panel_worker.py	2026-12-18 17:43:40.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/panel_worker.py	2026-12-21 12:01:16.476009402 -0300
+@@ -55,7 +55,7 @@
+ 
+ 
+ def log(msg: str) -> None:
+-    print(f"[V4 WORKER] {msg}", flush=True)
++    print(f"[V5 WORKER] {msg}", flush=True)
+ 
+ 
+ def sha256_file(path: Path) -> str:
+@@ -495,6 +495,7 @@
+                 preco_atual=quote.get("preco", np.nan),
+                 fonte_preco_atual=quote.get("fonte", "N/D"),
+                 momento_preco_atual=quote.get("momento", pd.NaT),
++                garch_data_reference=data_ref,
+             )
+         except Exception as exc:
+             erros[ativo] = f"Confluência — {type(exc).__name__}: {exc}"
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/requirements.txt GARCH_GEX_Confluencia_V5/requirements.txt
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/requirements.txt	2026-12-18 17:41:58.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/requirements.txt	2026-12-21 12:05:03.977707193 -0300
+@@ -1,4 +1,4 @@
+-streamlit>=1.40,<2.0
++streamlit>=1.50,<2.0
+ pandas>=2.2,<3.0
+ numpy>=1.26,<3.0
+ yfinance>=0.2.66,<1.0
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/tests/test_core.py GARCH_GEX_Confluencia_V5/tests/test_core.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/tests/test_core.py	2026-12-18 17:50:54.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/tests/test_core.py	2026-12-21 12:03:14.959425831 -0300
+@@ -231,5 +231,5 @@
+ 
+ def test_cache_rejects_wrong_direction(tmp_path):
+     p=payload()
+-    p['resultados']['TEST']['blocos']['Mensal × 30D']['principal']['Banda GARCH']='-1,5σ'
++    p['resultados']['TEST']['blocos'][core.NOMES_BLOCOS[0]]['principal']['Banda GARCH']='-1,5σ'
+     with pytest.raises(ValueError):cm.save_cache(p,tmp_path/'bad.pkl')
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/tests/test_v5.py GARCH_GEX_Confluencia_V5/tests/test_v5.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/tests/test_v5.py	1969-12-31 21:00:00.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/tests/test_v5.py	2026-12-21 12:06:08.381807984 -0300
+@@ -0,0 +1,318 @@
++"""Testes V5 (itens 1–3). Somente entradas matemáticas e documentos de protocolo
++artificiais explicitamente isolados. Nada aqui é dado de mercado nem alimenta o painel."""
++import json
++import math
++
++import numpy as np
++import pandas as pd
++import pytest
++
++import backtest_core as bt
++import cache_manager as cm
++import confluence_core as core
++import gex_core as gex
++import zonas_core as zonas
++
++
++# ---------------------------------------------------------------- item 1: janelas
++@pytest.mark.parametrize(
++    "periodo,ref,data_ref,inicio,fim,parcial",
++    [
++        ("MENSAL", "2026-12-17", "2026-12-21", "2026-12-18", "2026-12-31", False),
++        ("SEMESTRAL", "2026-12-17", "2026-12-21", "2026-12-18", "2026-12-31", False),
++        ("ANUAL", "2026-12-17", "2026-12-21", "2026-12-18", "2026-12-31", False),
++        # Base GEX do mês anterior: vencimentos anteriores ao início do período não entram.
++        ("MENSAL", "2026-12-30", "2027-01-04", "2027-01-01", "2027-01-31", False),
++        # Semestre termina antes do limite ref+180 dias.
++        ("SEMESTRAL", "2027-01-05", "2027-01-06", "2027-01-06", "2027-06-30", False),
++        # Ano termina depois do limite da base: cobertura parcial, fim = ref + 180 dias.
++        ("ANUAL", "2027-01-05", "2027-01-06", "2027-01-06", "2027-07-04", True),
++        # 2º semestre a partir de julho: 31/12 fica além de ref+180.
++        ("SEMESTRAL", "2027-07-01", "2027-07-02", "2027-07-02", "2027-12-28", True),
++    ],
++)
++def test_janela_periodo(periodo, ref, data_ref, inicio, fim, parcial):
++    j = core.janela_gex_periodo(periodo, pd.Timestamp(ref), pd.Timestamp(data_ref))
++    assert j["vencimento_inicial"] == pd.Timestamp(inicio)
++    assert j["vencimento_final"] == pd.Timestamp(fim)
++    assert j["cobertura_parcial"] is parcial
++    assert j["janela_vazia"] is False
++
++
++def test_janela_vazia():
++    # Base GEX no último dia do período: não há vencimento futuro dentro do mês.
++    j = core.janela_gex_periodo("MENSAL", pd.Timestamp("2026-12-31"), pd.Timestamp("2026-12-31"))
++    assert j["janela_vazia"] is True
++
++
++def test_blocos_v5():
++    assert [b["garch_periodo"] for b in core.BLOCOS_CONFLUENCIA] == ["MENSAL", "SEMESTRAL", "ANUAL"]
++    assert set(core.NOMES_BLOCOS) == cm.BLOCOS_ESPERADOS
++
++
++def _fixture_frame(tmp_path):
++    """Documentos de protocolo artificiais (mesmo formato do teste de ingestão V4)."""
++    ins = tmp_path / "IN.xml"; pr = tmp_path / "PR.xml"; pe = tmp_path / "PE.txt"
++
++    def instrument(i, t, body):
++        return f"<Instrm><FinInstrmId><OthrId><Id>{i}</Id></OthrId></FinInstrmId><TckrSymb>{t}</TckrSymb>{body}</Instrm>"
++
++    def opt(i, t, side, k, venc):
++        return instrument(i, t, f"<OptnOnEqtsInf><UndrlygInstrmId><OthrId><Id>1</Id></OthrId></UndrlygInstrmId><OptnTp>{side}</OptnTp><OptnStyle>EURO</OptnStyle><ExrcPric>{k}</ExrcPric><XprtnDt>{venc}</XprtnDt><AllcnRndLot>100</AllcnRndLot><PricFctr>1</PricFctr><TradgCcy>BRL</TradgCcy></OptnOnEqtsInf>")
++
++    ins.write_text('<Root xmlns="urn:bvmf.100.02.xsd">'
++                   + instrument(1, "ZZZZ3", "<PricFctr>1</PricFctr><TradgCcy>BRL</TradgCcy>")
++                   + opt(2, "ZZZZA100", "CALL", 100, "2027-01-15") + opt(3, "ZZZZM100", "PUTT", 100, "2027-01-15")
++                   + opt(4, "ZZZZB100", "CALL", 100, "2027-02-19") + opt(5, "ZZZZN100", "PUTT", 100, "2027-02-19")
++                   + "</Root>")
++
++    def report(i, s, oi, p):
++        return f"<PricRpt><TradDt><Dt>2026-12-17</Dt></TradDt><FinInstrmId><OthrId><Id>{i}</Id></OthrId></FinInstrmId><TckrSymb>{s}</TckrSymb><OpnIntrst>{oi}</OpnIntrst><BestBidPric>{p*.99}</BestBidPric><BestAskPric>{p*1.01}</BestAskPric><LastPric>{p}</LastPric><TradAvrgPric>{p}</TradAvrgPric><TradQty>2</TradQty><FinInstrmQty>10</FinInstrmQty><NtlFinVol>{p*10}</NtlFinVol></PricRpt>"
++
++    pr.write_text('<Root xmlns="urn:bvmf.217.01.xsd">' + report(1, "ZZZZ3", 0, 100)
++                  + report(2, "ZZZZA100", 100, 4) + report(3, "ZZZZM100", 100, 4)
++                  + report(4, "ZZZZB100", 50, 6) + report(5, "ZZZZN100", 50, 6) + "</Root>")
++    pe.write_text("symbol;type;style;date;strike;premium;iv\n"
++                  "ZZZZA100;CALL;EURO;20270115;100;4;30\nZZZZM100;PUTT;EURO;20270115;100;4;30\n"
++                  "ZZZZB100;CALL;EURO;20270219;100;6;30\nZZZZN100;PUTT;EURO;20270219;100;6;30\n")
++    _, options = gex.parse_instruments(ins)
++    prices = gex.parse_price_report(pr)
++    ref = gex.parse_reference_premium(pe)
++    return gex.build_market_base(options, prices, ref, pd.Timestamp("2026-12-17"))
++
++
++def test_oi_por_vencimento_e_janela(tmp_path, monkeypatch):
++    frame = _fixture_frame(tmp_path)
++    by_mat = frame.attrs["oi_before_filters_by_maturity"]
++    assert by_mat == {"ZZZZ3|2027-01-15": 200.0, "ZZZZ3|2027-02-19": 100.0}
++    monkeypatch.setattr(gex, "TAXA_LIVRE_RISCO_ANUAL", .1)
++    monkeypatch.setattr(gex, "RISK_FREE_RATE", .1)
++    result, _ = gex.compute_iv_gamma_gex(frame)
++    monkeypatch.setattr(gex, "gex_series", gex.prepare_panel_data(result))
++    monkeypatch.setattr(gex, "metadata", {"oi_before_filters_by_maturity": by_mat})
++    gex.invalidate_metrics_cache()
++    try:
++        # Janela de janeiro: só o vencimento 15/01.
++        _, m = gex.get_metrics_window("ZZZZ3", "jan", "2027-01-01", "2027-01-31")
++        assert m["maturities"] == ["2027-01-15"]
++        assert m["open_interest"] == 200
++        assert m["quality"]["oi_before_filters"] == 200
++        assert m["quality"]["oi_retained_pct"] == pytest.approx(100.0)
++        assert m["quality"]["eligible"] is True
++        # Janela cumulativa até fevereiro: os dois vencimentos.
++        _, m2 = gex.get_metrics_window("ZZZZ3", "fev", "2026-12-18", "2027-02-28")
++        assert m2["maturities"] == ["2027-01-15", "2027-02-19"]
++        assert m2["open_interest"] == 300 and m2["quality"]["oi_before_filters"] == 300
++        # Janela de dezembro: sem vencimentos → sem métricas (nada inventado).
++        _, m3 = gex.get_metrics_window("ZZZZ3", "dez", "2026-12-18", "2026-12-31")
++        assert m3 is None
++        # Sem metadado por vencimento: cobertura não calculável → não elegível.
++        monkeypatch.setattr(gex, "metadata", {})
++        gex.invalidate_metrics_cache()
++        _, m4 = gex.get_metrics_window("ZZZZ3", "jan", "2027-01-01", "2027-01-31")
++        assert m4["quality"]["oi_before_filters"] is None and m4["quality"]["eligible"] is False
++    finally:
++        gex.invalidate_metrics_cache()
++
++
++def test_confluencia_usa_janela(tmp_path, monkeypatch):
++    frame = _fixture_frame(tmp_path)
++    monkeypatch.setattr(gex, "TAXA_LIVRE_RISCO_ANUAL", .1)
++    monkeypatch.setattr(gex, "RISK_FREE_RATE", .1)
++    result, _ = gex.compute_iv_gamma_gex(frame)
++    monkeypatch.setattr(gex, "gex_series", gex.prepare_panel_data(result))
++    monkeypatch.setattr(gex, "metadata", {"oi_before_filters_by_maturity": frame.attrs["oi_before_filters_by_maturity"]})
++    monkeypatch.setitem(core.garch.ATIVOS, "ZZZZ3", {"nome": "teste", "setor": "teste", "mercado": "B3", "moeda": "BRL"})
++    gex.invalidate_metrics_cache()
++    bandas = {"menos_2": 90.0, "menos_15": 95.0, "mais_15": 105.0, "mais_2": 110.0, "sigma": 0.05,
++              "periodo_inicio": pd.Timestamp("2027-01-01"), "periodo_fim": pd.Timestamp("2027-01-31")}
++    gd = {"preco": 100.0, "intervalo": "test", "momento": pd.NaT,
++          "bandas": {"MENSAL": bandas, "SEMESTRAL": None, "ANUAL": None}, "erros": {}, "atr": {"atr": 2.0}}
++    try:
++        r = core.calcular_confluencia_ativo("ZZZZ3", gd, pd.Timestamp("2026-12-17"), 100.0, "test", pd.NaT,
++                                            garch_data_reference=pd.Timestamp("2027-01-04"))
++        mensal = r["blocos"][core.NOMES_BLOCOS[0]]
++        assert mensal["metrics"]["maturities"] == ["2027-01-15"]
++        assert mensal["janela"]["vencimento_inicial"] == pd.Timestamp("2027-01-01")
++        assert mensal["motivo_gex_indisponivel"] is None
++        for item in mensal["comparacoes_principal"]:
++            assert item["GEX vencimento final"] == "2027-01-31"
++        # Semestral 1º/2027 cobre os dois vencimentos (cumulativo).
++        semestral = r["blocos"][core.NOMES_BLOCOS[1]]
++        assert semestral["metrics"]["maturities"] == ["2027-01-15", "2027-02-19"]
++        assert r["atr"]["atr"] == 2.0
++        assert any(n["tipo"] == "GARCH" for n in r["niveis"])
++    finally:
++        gex.invalidate_metrics_cache()
++
++
++# ---------------------------------------------------------------- ATR
++def test_atr_exato():
++    idx = pd.date_range("2026-01-01", periods=16, freq="D")
++    close = pd.Series(np.arange(100.0, 116.0), index=idx)
++    df = pd.DataFrame({"Open": close, "High": close + 1.0, "Low": close - 1.0, "Close": close}, index=idx)
++    # TR = max(2, |c+1-(c-1)|=2, |c-1-(c-1)|=0) = 2 em todos os dias com close anterior.
++    r = core.calcular_atr(df, 14)
++    assert r["atr"] == pytest.approx(2.0) and r["atr_data"] == "2026-01-16"
++    # Gap: último dia abre muito acima → TR = High − Close anterior.
++    df.loc[idx[-1], ["High", "Low", "Close"]] = [130.0, 125.0, 128.0]
++    trs = [2.0] * 13 + [130.0 - 114.0]
++    assert core.calcular_atr(df, 14)["atr"] == pytest.approx(sum(trs) / 14)
++    assert math.isnan(core.calcular_atr(df.iloc[:14], 14)["atr"])
++    assert math.isnan(core.calcular_atr(None, 14)["atr"])
++
++
++# ---------------------------------------------------------------- item 2: zonas
++def _nivel(tipo, lado, rotulo, nivel, periodo="MENSAL", rank=None):
++    return {"tipo": tipo, "lado": lado, "rotulo": rotulo, "nivel": nivel, "periodo": periodo, "rank": rank, "bloco": "x"}
++
++
++def _ativo(niveis, preco=100.0, atr=1.0, spot=100.0):
++    return {"Ativo": "TEST", "Spot GEX": spot, "Preço atual": preco, "atr": {"atr": atr}, "niveis": niveis}
++
++
++def test_zona_exige_garch_e_wall_do_mesmo_lado():
++    niveis = [
++        _nivel("GARCH", "inferior", "GARCH Mensal -1,5σ", 95.0),
++        _nivel("WALL", "inferior", "Put W1 (Mês)", 95.5, rank=1),
++        _nivel("GARCH", "superior", "GARCH Mensal +1,5σ", 105.0),
++        _nivel("WALL", "inferior", "Put W2 (Mês)", 105.2, rank=2),  # Put perto de banda superior: inválido
++        _nivel("GARCH", "superior", "GARCH Semestral +2σ", 120.0, "SEMESTRAL"),  # sem Wall: não é zona
++    ]
++    z = zonas.construir_zonas_ativo(_ativo(niveis), 1.0)
++    assert len(z) == 1
++    assert z[0]["Zona inferior"] == 95.0 and z[0]["Zona superior"] == 95.5
++    assert z[0]["Fontes"] == 2 and z[0]["Tem W1"] is True
++
++
++def test_largura_maxima_e_periodos():
++    niveis = [
++        _nivel("GARCH", "superior", "GARCH Mensal +2σ", 110.0),
++        _nivel("WALL", "superior", "Call W1 (Mês)", 110.4, rank=1),
++        _nivel("GARCH", "superior", "GARCH Semestral +1,5σ", 110.9, "SEMESTRAL"),
++        _nivel("WALL", "superior", "Call W2 (Semestre)", 111.2, "SEMESTRAL", rank=2),  # 1,2% da 1ª: nova zona
++        _nivel("GARCH", "superior", "GARCH Anual +1,5σ", 111.5, "ANUAL"),
++    ]
++    z = zonas.construir_zonas_ativo(_ativo(niveis), 1.0)
++    assert len(z) == 2
++    a, b = sorted(z, key=lambda x: x["Zona inferior"])
++    assert (a["Zona inferior"], a["Zona superior"]) == (110.0, 110.9)
++    assert a["Períodos GARCH distintos"] == 2 and a["Largura zona % Spot"] == pytest.approx(0.9)
++    assert (b["Zona inferior"], b["Zona superior"]) == (111.2, 111.5)
++    for zona in z:
++        assert zona["Largura zona % Spot"] <= 1.0 + 1e-9
++
++
++def test_flip_entra_mas_nao_abre_zona():
++    niveis = [
++        _nivel("GARCH", "inferior", "GARCH Mensal -2σ", 90.0),
++        _nivel("WALL", "inferior", "Put W1 (Mês)", 90.3, rank=1),
++        _nivel("FLIP", "neutro", "Gamma Flip (Mês)", 90.6),
++        _nivel("FLIP", "neutro", "Gamma Flip (Ano)", 99.0, "ANUAL"),
++    ]
++    z = zonas.construir_zonas_ativo(_ativo(niveis), 1.0)
++    assert len(z) == 1 and z[0]["Tem Gamma Flip"] is True and z[0]["Fontes"] == 3
++    assert z[0]["Zona superior"] == 90.6
++
++
++def test_sem_spot_sem_zona():
++    assert zonas.construir_zonas_ativo(_ativo([_nivel("GARCH", "inferior", "g", 90.0)], spot=float("nan"))) == []
++
++
++# ---------------------------------------------------------------- item 3: preço, ATR, R/R
++def _duas_zonas():
++    return [
++        _nivel("GARCH", "inferior", "GARCH Mensal -1,5σ", 95.0),
++        _nivel("WALL", "inferior", "Put W1 (Mês)", 95.5, rank=1),
++        _nivel("GARCH", "superior", "GARCH Mensal +1,5σ", 105.0),
++        _nivel("WALL", "superior", "Call W1 (Mês)", 105.6, rank=1),
++    ]
++
++
++def test_risco_retorno_suporte_e_resistencia():
++    df = zonas.dataframe_zonas({"TEST": _ativo(_duas_zonas(), preco=100.0, atr=1.0)}, 1.0, 0.5)
++    assert len(df) == 2
++    sup = df[df["Papel da zona"].str.startswith("SUPORTE")].iloc[0]
++    res = df[df["Papel da zona"].str.startswith("RESISTÊNCIA")].iloc[0]
++    # Suporte 95,0–95,5: entrada 95,5; stop 95,0 − 0,5 = 94,5; alvo = centro da resistência 105,3.
++    assert sup["Entrada ref."] == 95.5 and sup["Stop ref."] == pytest.approx(94.5)
++    assert sup["Alvo ref."] == pytest.approx(105.3)
++    assert sup["Retorno/Risco"] == pytest.approx((105.3 - 95.5) / 1.0)
++    assert sup["Dist Preço→Zona %"] == pytest.approx(4.5) and sup["Dist Preço→Zona em ATR"] == pytest.approx(4.5)
++    assert sup["Largura zona em ATR"] == pytest.approx(0.5)
++    # Resistência 105,0–105,6: entrada 105,0; stop 105,6 + 0,5 = 106,1; alvo = centro do suporte 95,25.
++    assert res["Entrada ref."] == 105.0 and res["Stop ref."] == pytest.approx(106.1)
++    assert res["Retorno/Risco"] == pytest.approx((105.0 - 95.25) / 1.1)
++    # Ordenação pela distância do preço: 105,0 está a 5%, suporte a 4,5%.
++    assert df.iloc[0]["Papel da zona"].startswith("SUPORTE")
++
++
++def test_preco_dentro_e_sem_dados():
++    df = zonas.dataframe_zonas({"TEST": _ativo(_duas_zonas(), preco=95.2, atr=1.0)}, 1.0, 0.5)
++    dentro = df[df["Papel da zona"] == "PREÇO DENTRO DA ZONA"].iloc[0]
++    assert dentro["Dist Preço→Zona %"] == 0 and dentro["Entrada ref."] == 95.2
++    # Sem preço válido: nenhuma métrica dependente de preço é preenchida.
++    df2 = zonas.dataframe_zonas({"TEST": _ativo(_duas_zonas(), preco=float("nan"), atr=1.0)}, 1.0, 0.5)
++    assert df2["Dist Preço→Zona %"].isna().all() and (df2["Papel da zona"] == "N/D").all()
++    # Sem ATR: stop e R/R vazios, alvo ainda geométrico.
++    df3 = zonas.dataframe_zonas({"TEST": _ativo(_duas_zonas(), preco=100.0, atr=float("nan"))}, 1.0, 0.5)
++    assert df3["Stop ref."].isna().all() and df3["Retorno/Risco"].isna().all() and df3["Alvo ref."].notna().all()
++
++
++def test_sem_zona_oposta():
++    niveis = _duas_zonas()[:2]
++    df = zonas.dataframe_zonas({"TEST": _ativo(niveis, preco=100.0, atr=1.0)}, 1.0, 0.5)
++    assert math.isnan(df.iloc[0]["Alvo ref."]) and df.iloc[0]["Alvo (zona oposta)"].startswith("Sem zona")
++
++
++# ---------------------------------------------------------------- níveis estruturais
++def test_niveis_ignoram_gex_inelegivel():
++    m = {"spot": 100, "call_walls": [{"rank": 1, "strike": 105, "gamma_1pct": 1, "share_pct": 10, "distance_pct": 5}],
++         "put_walls": [], "gamma_flip": 99.0, "quality": {"eligible": False}}
++    b = {"menos_2": 90.0, "menos_15": 95.0, "mais_15": 105.0, "mais_2": 110.0, "sigma": 0.05}
++    res = {"blocos": {core.NOMES_BLOCOS[0]: {"bandas": b, "metrics": m}}}
++    n = core.niveis_estruturais_ativo(res)
++    assert {x["tipo"] for x in n} == {"GARCH"} and len(n) == 4
++    m["quality"]["eligible"] = True
++    n = core.niveis_estruturais_ativo(res)
++    assert sum(x["tipo"] == "WALL" for x in n) == 1 and sum(x["tipo"] == "FLIP" for x in n) == 1
++
++
++# ---------------------------------------------------------------- cache / backtest
++def test_cache_rejeita_blocos_v4(tmp_path):
++    item = {"Spot GEX": 100., "Nível Wall/Região": 102., "Nível banda": 103., "Diferença Wall↔Banda %": 1.,
++            "Wall/Região GEX": "Call W1", "Banda GARCH": "+1,5σ", "Rank Wall": 1}
++    blocks = {n: {"principal": dict(item), "bandas": {"mais_15": 103}, "metrics": {"quality": {"eligible": True}}}
++              for n in ("Mensal × 30D", "Semestral × 90D", "Semestral × 180D")}
++    p = {"cache_schema": cm.CACHE_SCHEMA, "generated_at": "2026-12-18T14:00:00-03:00", "gex_reference_date": "2026-12-17",
++         "garch_data_reference": "2026-12-18", "resultados": {"TEST": {"Ativo": "TEST", "blocos": blocks}}, "core_hashes": cm.hashes()}
++    with pytest.raises(ValueError):
++        cm.save_cache(p, tmp_path / "x.pkl")
++
++
++def test_snapshot_usa_fim_da_janela(tmp_path):
++    item = {"Zona inferior": 102., "Zona superior": 103., "Wall/Região GEX": "Call W1", "Rank Wall": 1, "Banda GARCH": "+1,5σ",
++            "Nível Wall/Região": 102., "Nível banda": 103., "Diferença Wall↔Banda %": 1.}
++    blocos = {}
++    for cfg in core.BLOCOS_CONFLUENCIA:
++        blocos[cfg["bloco"]] = {"config": cfg, "bandas": {"periodo_fim": "2026-12-31"},
++                                "janela": {"vencimento_final": "2026-12-18"}, "principal": dict(item), "secundaria": None}
++    payload = {"generated_at": "2026-12-17T14:00:00-03:00", "gex_reference_date": "2026-12-16", "garch_data_reference": "2026-12-17",
++               "core_hashes": {}, "resultados": {"T": {"Preço atual": 100.0, "Momento preço atual": "2026-12-17 13:55", "blocos": blocos}}}
++    path = bt.archive_snapshot(payload, tmp_path)
++    rows = json.loads(path.read_text())["rows"]
++    assert rows and all(r["until"] == "2026-12-18" for r in rows)
++
++
++def test_janelas_identicas_nao_duplicam_walls():
++    m = {"spot": 100, "call_walls": [{"rank": 1, "strike": 105, "gamma_1pct": 1, "share_pct": 10, "distance_pct": 5}],
++         "put_walls": [], "gamma_flip": float("nan"), "quality": {"eligible": True}}
++    b = {"menos_2": 90.0, "menos_15": 95.0, "mais_15": 105.0, "mais_2": 110.0, "sigma": 0.05}
++    dez = {"vencimento_inicial": pd.Timestamp("2026-12-18"), "vencimento_final": pd.Timestamp("2026-12-31")}
++    res = {"blocos": {n: {"bandas": b, "metrics": m, "janela": dict(dez)} for n in core.NOMES_BLOCOS}}
++    walls = [x for x in core.niveis_estruturais_ativo(res) if x["tipo"] == "WALL"]
++    assert len(walls) == 1 and walls[0]["rotulo"] == "Call W1 (Mês=Semestre=Ano)"
++    # Janela anual diferente: passa a contar como segunda fonte.
++    res["blocos"][core.NOMES_BLOCOS[2]]["janela"]["vencimento_final"] = pd.Timestamp("2027-06-15")
++    walls = [x for x in core.niveis_estruturais_ativo(res) if x["tipo"] == "WALL"]
++    assert sorted(w["rotulo"] for w in walls) == ["Call W1 (Ano)", "Call W1 (Mês=Semestre)"]
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/validate_live.py GARCH_GEX_Confluencia_V5/validate_live.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/validate_live.py	2026-12-18 17:50:14.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/validate_live.py	2026-12-21 12:02:58.026420563 -0300
+@@ -14,7 +14,7 @@
+ 
+ def main():
+     parser=argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument('--output',default='.panel_cache/painel_v4.pkl')
++    parser.add_argument('--output',default='.panel_cache/painel_v5.pkl')
+     parser.add_argument('--timeout',type=int,default=3600)
+     args=parser.parse_args()
+     root=Path(__file__).resolve().parent
+diff -ruN -x docs -x __pycache__ -x .pytest_cache -x 'AUDITORIA_*' -x CHANGELOG.md /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/zonas_core.py GARCH_GEX_Confluencia_V5/zonas_core.py
+--- /home/claude/extract_garch/GARCH_GEX_Confluencia_V4/zonas_core.py	1969-12-31 21:00:00.000000000 -0300
++++ GARCH_GEX_Confluencia_V5/zonas_core.py	2026-12-21 12:01:04.761797125 -0300
+@@ -0,0 +1,210 @@
++# -*- coding: utf-8 -*-
++"""Zonas de interesse V5 (itens 2 e 3).
++
++Item 2 — Clusters: agrupa, por lado, todos os níveis estruturais já calculados
++(bandas GARCH Mensal/Semestral/Anual, Call/Put W1–W3 de cada janela e Gamma Flip)
++que ficam a no máximo `tolerancia_pct` (normalizada pelo Spot GEX, mesma régua da
++Confluência %) uns dos outros. Uma zona só é "de confluência" quando contém ao
++menos uma banda GARCH e uma Wall do MESMO lado (Call × superior, Put × inferior).
++
++Item 3 — Leitura operacional: ordena pela distância do Preço atual até a zona,
++mostra a largura da zona em % e em ATR, e um risco/retorno geométrico:
++  entrada = borda da zona mais próxima do preço (ou o próprio preço, se dentro);
++  stop    = borda oposta da zona ± `stop_atr_mult` × ATR;
++  alvo    = centro da zona de confluência mais próxima do lado oposto ao preço.
++
++Sem score composto e sem sinal de compra/venda. Parâmetros são políticas
++ajustáveis na interface, não estimativas estatísticas. Nenhum nível é criado:
++se faltar dado, o campo fica NaN/N/D.
++"""
++from __future__ import annotations
++
++import math
++from typing import Any
++
++import numpy as np
++import pandas as pd
++
++# Mesmo limiar visual "⭐ CONF <1%" já usado no Radar W1 da V4.
++TOLERANCIA_PADRAO_PCT = 1.0
++# Folga do stop além da borda da zona, em múltiplos do ATR.
++STOP_ATR_MULT_PADRAO = 0.5
++
++
++def _num(x: Any) -> float:
++    try:
++        v = float(x)
++        return v if math.isfinite(v) else float("nan")
++    except (TypeError, ValueError):
++        return float("nan")
++
++
++def _agrupar_lado(niveis: list[dict], flips: list[dict], spot: float, tolerancia_pct: float, lado: str) -> list[dict]:
++    """Agrupa níveis ordenados: uma zona nunca excede `tolerancia_pct` do Spot GEX de largura.
++
++    Algoritmo determinístico: percorre níveis em ordem crescente; o nível entra na
++    zona aberta se (nível − mínimo da zona) / Spot × 100 ≤ tolerância; senão abre
++    nova zona. Gamma Flip não abre zona: entra apenas em zona existente compatível
++    com a mesma regra de largura.
++    """
++    limite = tolerancia_pct / 100.0 * spot
++    ordenados = sorted(niveis, key=lambda n: (n["nivel"], n["rotulo"]))
++    grupos: list[list[dict]] = []
++    for n in ordenados:
++        if grupos and n["nivel"] - grupos[-1][0]["nivel"] <= limite + 1e-12:
++            grupos[-1].append(n)
++        else:
++            grupos.append([n])
++
++    zonas = []
++    for g in grupos:
++        tem_garch = any(x["tipo"] == "GARCH" for x in g)
++        tem_wall = any(x["tipo"] == "WALL" for x in g)
++        if not (tem_garch and tem_wall):
++            continue
++        membros = list(g)
++        lo = min(x["nivel"] for x in membros)
++        hi = max(x["nivel"] for x in membros)
++        for f in flips:
++            if max(hi, f["nivel"]) - min(lo, f["nivel"]) <= limite + 1e-12:
++                membros.append(f)
++                lo, hi = min(lo, f["nivel"]), max(hi, f["nivel"])
++        zonas.append({"lado_estrutura": lado, "membros": membros, "inferior": lo, "superior": hi})
++    return zonas
++
++
++def construir_zonas_ativo(ativo_resultado: dict[str, Any], tolerancia_pct: float = TOLERANCIA_PADRAO_PCT) -> list[dict[str, Any]]:
++    """Zonas estruturais (independentes do preço) de um ativo."""
++    spot = _num(ativo_resultado.get("Spot GEX"))
++    if not (math.isfinite(spot) and spot > 0) or not (math.isfinite(tolerancia_pct) and tolerancia_pct > 0):
++        return []
++    niveis = [n for n in (ativo_resultado.get("niveis") or []) if math.isfinite(_num(n.get("nivel"))) and _num(n.get("nivel")) > 0]
++    flips = [n for n in niveis if n["tipo"] == "FLIP"]
++    zonas = []
++    for lado in ("inferior", "superior"):
++        candidatos = [n for n in niveis if n["lado"] == lado and n["tipo"] in ("GARCH", "WALL")]
++        zonas.extend(_agrupar_lado(candidatos, flips, spot, tolerancia_pct, lado))
++
++    saida = []
++    for z in zonas:
++        m = z["membros"]
++        garch_m = [x for x in m if x["tipo"] == "GARCH"]
++        walls_m = [x for x in m if x["tipo"] == "WALL"]
++        flips_m = [x for x in m if x["tipo"] == "FLIP"]
++        periodos_garch = sorted({x["periodo"] for x in garch_m})
++        periodos_gex = sorted({x["periodo"] for x in walls_m})
++        largura = z["superior"] - z["inferior"]
++        saida.append({
++            "Ativo": ativo_resultado.get("Ativo"),
++            "Lado da estrutura": "Put × bandas inferiores" if z["lado_estrutura"] == "inferior" else "Call × bandas superiores",
++            "lado_estrutura": z["lado_estrutura"],
++            "Zona inferior": float(z["inferior"]),
++            "Zona superior": float(z["superior"]),
++            "Centro da zona": float((z["inferior"] + z["superior"]) / 2.0),
++            "Largura zona R$": float(largura),
++            "Largura zona % Spot": float(largura / spot * 100.0),
++            "Fontes": len(m),
++            "Bandas GARCH": len(garch_m),
++            "Períodos GARCH distintos": len(periodos_garch),
++            "Walls": len(walls_m),
++            "Janelas GEX distintas": len(periodos_gex),
++            "Tem W1": any(x.get("rank") == 1 for x in walls_m),
++            "Tem Gamma Flip": bool(flips_m),
++            "Componentes": " + ".join(x["rotulo"] for x in sorted(m, key=lambda y: y["nivel"])),
++            "Spot GEX": spot,
++            "Tolerância %": float(tolerancia_pct),
++        })
++    return saida
++
++
++def _alvo_oposto(zona: dict, zonas: list[dict], preco: float) -> tuple[float, str]:
++    """Centro da zona de confluência mais próxima do outro lado do preço."""
++    if zona["Zona superior"] < preco or (zona["Zona inferior"] <= preco <= zona["Zona superior"] and zona["lado_estrutura"] == "inferior"):
++        candidatas = [z for z in zonas if z is not zona and z["Zona inferior"] > preco]
++        if not candidatas:
++            return float("nan"), "Sem zona de confluência acima do preço"
++        alvo = min(candidatas, key=lambda z: z["Zona inferior"])
++    else:
++        candidatas = [z for z in zonas if z is not zona and z["Zona superior"] < preco]
++        if not candidatas:
++            return float("nan"), "Sem zona de confluência abaixo do preço"
++        alvo = max(candidatas, key=lambda z: z["Zona superior"])
++    return alvo["Centro da zona"], alvo["Componentes"]
++
++
++def avaliar_zonas_preco(zonas: list[dict], preco_atual: Any, atr: Any, stop_atr_mult: float = STOP_ATR_MULT_PADRAO) -> list[dict]:
++    """Acrescenta métricas que dependem do Preço atual e do ATR (item 3)."""
++    preco = _num(preco_atual)
++    atr = _num(atr)
++    saida = []
++    for z in zonas:
++        r = dict(z)
++        lo, hi, centro = z["Zona inferior"], z["Zona superior"], z["Centro da zona"]
++        r["ATR"] = atr
++        r["Largura zona em ATR"] = (hi - lo) / atr if math.isfinite(atr) and atr > 0 else float("nan")
++        r["Preço atual"] = preco
++        for k in ("Papel da zona", "Dist Preço→Zona R$", "Dist Preço→Zona %", "Dist Preço→Zona em ATR",
++                  "Entrada ref.", "Stop ref.", "Alvo ref.", "Alvo (zona oposta)", "Risco R$", "Retorno R$", "Retorno/Risco"):
++            r[k] = float("nan") if k not in ("Papel da zona", "Alvo (zona oposta)") else "N/D"
++        if not (math.isfinite(preco) and preco > 0):
++            saida.append(r)
++            continue
++
++        if lo <= preco <= hi:
++            dist = 0.0
++            papel = "PREÇO DENTRO DA ZONA"
++            entrada = preco
++            compra = z["lado_estrutura"] == "inferior"
++        elif hi < preco:
++            dist = preco - hi
++            papel = "SUPORTE (zona abaixo do preço)"
++            entrada = hi
++            compra = True
++        else:
++            dist = lo - preco
++            papel = "RESISTÊNCIA (zona acima do preço)"
++            entrada = lo
++            compra = False
++
++        r["Papel da zona"] = papel
++        r["Dist Preço→Zona R$"] = float(dist)
++        r["Dist Preço→Zona %"] = float(dist / preco * 100.0)
++        r["Dist Preço→Zona em ATR"] = float(dist / atr) if math.isfinite(atr) and atr > 0 else float("nan")
++        r["Entrada ref."] = float(entrada)
++
++        if math.isfinite(atr) and atr > 0 and math.isfinite(stop_atr_mult) and stop_atr_mult >= 0:
++            stop = lo - stop_atr_mult * atr if compra else hi + stop_atr_mult * atr
++            r["Stop ref."] = float(stop)
++            risco = (entrada - stop) if compra else (stop - entrada)
++            r["Risco R$"] = float(risco)
++        alvo, nome_alvo = _alvo_oposto(z, zonas, preco)
++        r["Alvo (zona oposta)"] = nome_alvo
++        if math.isfinite(alvo):
++            r["Alvo ref."] = float(alvo)
++            retorno = (alvo - entrada) if compra else (entrada - alvo)
++            r["Retorno R$"] = float(retorno)
++            risco = r["Risco R$"]
++            if math.isfinite(risco) and risco > 0 and retorno > 0:
++                r["Retorno/Risco"] = float(retorno / risco)
++        saida.append(r)
++    return saida
++
++
++def dataframe_zonas(resultados: dict[str, dict[str, Any]], tolerancia_pct: float = TOLERANCIA_PADRAO_PCT,
++                    stop_atr_mult: float = STOP_ATR_MULT_PADRAO) -> pd.DataFrame:
++    """Tabela de zonas de todos os ativos, ordenada pela distância do preço (item 3)."""
++    linhas = []
++    for res in resultados.values():
++        zonas = construir_zonas_ativo(res, tolerancia_pct)
++        atr = (res.get("atr") or {}).get("atr", float("nan"))
++        linhas.extend(avaliar_zonas_preco(zonas, res.get("Preço atual"), atr, stop_atr_mult))
++    df = pd.DataFrame(linhas)
++    if df.empty:
++        return df
++    df = df.drop(columns=["lado_estrutura"], errors="ignore")
++    df = df.sort_values(
++        ["Dist Preço→Zona %", "Fontes", "Ativo", "Zona inferior"],
++        ascending=[True, False, True, True],
++        na_position="last",
++    ).reset_index(drop=True)
++    return df

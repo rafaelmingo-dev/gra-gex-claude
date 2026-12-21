@@ -1,0 +1,12 @@
+gex_core.py::select_distinct_walls — AST idêntica — ffddf8594e85d5394c1171a49fffd98bae7fb7d95f8f443b3adeaca8cb096ced
+gex_core.py::wall_separation_threshold — AST idêntica — 993f86bf5b13bf0d8f0e52cd33fa2dc3066557ffeb57353298efb20b769815ff
+gex_core.py::filter_horizon — AST idêntica — fe06410a330d598e5fa971360075fe49fa0fc06aea2cefaca7f99fc3ea30ab1a
+gex_core.py::bsm_gamma — AST idêntica — c8806d8572c46c6d5303aa1553fb37d771ab8b2d6c493b0b372507e98e3f4178
+gex_core.py::aggregate_by_strike — AST idêntica — 8cb32d6d417d37f310d64154853de0af2687f4e30566bf5a98c62c648d737ab4
+confluence_core.py::metricas_zona_v3 — AST idêntica — d7bc4c1dffa7b5f009639860e063c5d3a9f6ffff86b4928c539ee2758cd7f823
+confluence_core.py::melhor_comparacao_v3 — AST idêntica — af887419f300308a322e5aac858676c637ae6ffa97c37382bbce7f625a653293
+confluence_core.py::construir_regioes_direcionais_v3 — AST idêntica — 323fc01355f2e62b5330c43ecc487a3855f842fed9ad7b8b906aee5e5042bc2c
+confluence_core.py::bandas_direcionais_para_regiao_v3 — AST idêntica — 3821b7fc91009e8804527a9620ce415a1c77bc77afa69f414bbc604362b81def
+garch_core.py::inicio_periodo — AST idêntica — 17a9a821da6f8d3aa2767bebb4926f7b62ef8800fda16e0cfae926fb900230f0
+garch_core.py::fim_periodo — AST idêntica — 83f6f22fe910c193e7ee268a4d5d4e1f46c7aebb63201f2d4acc22bc5c80dcc9
+garch_core.py::analisar_status — AST idêntica — 8d877de0cb35f6bc53adf096dbcaf4b283f39e18e0a1422add711822c06e2970

@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+.gex_cache/
+.panel_cache/
+
+.pytest_cache/
+backtest_results*.csv

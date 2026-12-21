@@ -1,0 +1,2385 @@
+--- V3/app.py
++++ V4/app.py
+@@ -17,10 +17,14 @@
+ import pandas as pd
+ import streamlit as st
+ 
+-CACHE_SCHEMA = 4
++from cache_manager import CACHE_SCHEMA, hashes, read_cache
++from validation_core import quote_valid, session_lag, BASE_MAX_SESSIONS, completed_session
++import threading
++import queue
++import time
+ MODULE_DIR = Path(__file__).resolve().parent
+ CACHE_DIR = MODULE_DIR / ".panel_cache"
+-CACHE_FILE = CACHE_DIR / "painel_v3.pkl"
++CACHE_FILE = CACHE_DIR / "painel_v4.pkl"
+ WORKER_FILE = MODULE_DIR / "panel_worker.py"
+ 
+ BANDAS_COMPARADAS = [
+@@ -31,7 +35,7 @@
+ ]
+ 
+ st.set_page_config(
+-    page_title="GARCH × GEX — Confluência V3",
++    page_title="GARCH × GEX — Confluência V4",
+     page_icon="📡",
+     layout="wide",
+ )
+@@ -66,18 +70,8 @@
+     return h.hexdigest()
+ 
+ 
+-def current_core_hashes() -> dict[str, str]:
+-    # O worker também participa da construção do payload/cache. Incluí-lo aqui
+-    # evita aceitar um cache produzido por uma versão incompatível do worker.
+-    return {
+-        nome: sha256_file(MODULE_DIR / nome)
+-        for nome in (
+-            "gex_core.py",
+-            "garch_core.py",
+-            "confluence_core.py",
+-            "panel_worker.py",
+-        )
+-    }
++def current_core_hashes():
++    return hashes(MODULE_DIR)
+ 
+ 
+ def carregar_cache():
+@@ -85,8 +79,7 @@
+         return None, "CACHE_AUSENTE"
+ 
+     try:
+-        with CACHE_FILE.open("rb") as f:
+-            payload = pickle.load(f)
++        payload = read_cache(CACHE_FILE)
+     except Exception as exc:
+         return None, f"CACHE_ILEGÍVEL: {type(exc).__name__}: {exc}"
+ 
+@@ -116,7 +109,7 @@
+     return "\n".join(seq[-n:])
+ 
+ 
+-def executar_worker(force_gex: bool):
++def executar_worker(force_gex: bool, quotes_only: bool = False):
+     """Executa B3/GEX/GARCH em processo separado e preserva o cache anterior em falha."""
+     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+ 
+@@ -129,6 +122,8 @@
+ 
+     if force_gex:
+         cmd.append("--force-gex")
++    if quotes_only:
++        cmd.append("--quotes-only")
+ 
+     env = os.environ.copy()
+     env.update(
+@@ -144,7 +139,7 @@
+     )
+ 
+     status = st.status(
+-        "Atualizando B3, GEX, GARCH e confluências...",
++        "Atualizando cotações..." if quotes_only else "Atualizando B3, GEX, GARCH e confluências...",
+         expanded=True,
+     )
+ 
+@@ -169,20 +164,41 @@
+ 
+     assert process.stdout is not None
+ 
+-    for raw in process.stdout:
+-        line = raw.rstrip()
+-        if not line:
+-            continue
+-        linhas.append(line)
+-        # O subprocesso é capturado para a interface; sem este print, as linhas
+-        # do worker desaparecem do Cloud Log justamente se o app for encerrado.
+-        print(line, flush=True)
+-        log_box.code(
+-            ultimas_linhas(linhas),
+-            language="text",
+-        )
+-
+-    return_code = process.wait()
++    q = queue.Queue(maxsize=1000)
++    def read_lines():
++        for raw in process.stdout:
++            try:
++                q.put_nowait(raw.rstrip())
++            except queue.Full:
++                pass
++    reader = threading.Thread(target=read_lines, daemon=True)
++    reader.start()
++    deadline = time.monotonic() + (300 if quotes_only else 3600)
++    try:
++        while reader.is_alive() or not q.empty() or process.poll() is None:
++            if time.monotonic() >= deadline:
++                raise TimeoutError('Tempo máximo de atualização excedido')
++            try:
++                line = q.get(timeout=0.25)
++            except queue.Empty:
++                continue
++            if line:
++                linhas.append(line)
++                print(line, flush=True)
++                log_box.code(ultimas_linhas(linhas), language='text')
++        return_code = process.wait(timeout=5)
++    except BaseException as exc:
++        if process.poll() is None:
++            process.terminate()
++            try: process.wait(timeout=5)
++            except subprocess.TimeoutExpired:
++                process.kill(); process.wait()
++        if not isinstance(exc, Exception):
++            raise
++        status.update(label='Atualização interrompida.', state='error')
++        return False, str(exc)
++    finally:
++        process.stdout.close()
+ 
+     if return_code != 0:
+         status.update(
+@@ -270,7 +286,7 @@
+ # CABEÇALHO
+ # ======================================================================================
+ 
+-st.title("GARCH × GEX — CONFLUÊNCIA V3")
++st.title("GARCH × GEX — CONFLUÊNCIA V4")
+ st.markdown(
+     '<div class="v3-sub">Radar W1 • Walls W2/W3 • Mensal×30D • Semestral×90D • Semestral×180D • GARCH Mensal/Semestral/Anual</div>',
+     unsafe_allow_html=True,
+@@ -282,6 +298,7 @@
+ # com botão primário e largura suficiente para permanecer visível no tablet.
+ # A lógica continua igual: o clique chama o worker com force_gex=True.
+ atualizar = False
++atualizar_precos = False
+ if payload is not None:
+     col_atualizar, col_ultima_atualizacao = st.columns([2, 5])
+ 
+@@ -294,6 +311,7 @@
+         )
+ 
+     with col_ultima_atualizacao:
++        atualizar_precos = st.button("Atualizar somente cotações", key="atualizar_precos")
+         st.caption(
+             f"Última atualização do painel: "
+             f"{fmt_momento(payload.get('generated_at'))}"
+@@ -334,8 +352,8 @@
+ 
+     st.stop()
+ 
+-if atualizar:
+-    ok, mensagem = executar_worker(force_gex=True)
++if atualizar or atualizar_precos:
++    ok, mensagem = executar_worker(force_gex=atualizar, quotes_only=atualizar_precos and not atualizar)
+ 
+     if ok:
+         st.rerun()
+@@ -361,6 +379,30 @@
+ import garch_core as garch
+ import plotly.graph_objects as go
+ 
++# Revalidar a idade na abertura/rerun; não apresentar cotação antiga como atual.
++try:
++    base_stale = pd.Timestamp(payload.get('history_completed_session', '1900-01-01')) < completed_session() or session_lag(payload['gex_reference_date']) > BASE_MAX_SESSIONS or pd.Timestamp(payload['garch_data_reference']).to_period('M') != garch.agora_local().to_period('M')
++except Exception:
++    base_stale = True
++if base_stale:
++    st.error('Base estrutural defasada ou período GARCH encerrado. Níveis históricos somente para consulta; alertas de preço desativados.')
++for res in resultados.values():
++    if base_stale or not quote_valid(res.get('Preço atual'),res.get('Momento preço atual')):
++        res['Última cotação registrada'] = res.get('Preço atual')
++        res['Horário última cotação registrada'] = res.get('Momento preço atual')
++        core.atualizar_preco_resultado(res, {'fonte':'N/D — cotação vencida ou base defasada'})
++# Timer apenas invalida a leitura vencida. Não faz download automático.
++@st.fragment(run_every=60)
++def monitor_validade():
++    try:
++        stale_now = pd.Timestamp(payload.get('history_completed_session','1900-01-01')) < completed_session() or session_lag(payload['gex_reference_date']) > BASE_MAX_SESSIONS or pd.Timestamp(payload['garch_data_reference']).to_period('M') != garch.agora_local().to_period('M')
++    except Exception:
++        stale_now = True
++    expired = any(np.isfinite(core.numero_seguro(r.get('Preço atual'))) and not quote_valid(r.get('Preço atual'),r.get('Momento preço atual')) for r in resultados.values())
++    if (stale_now and not base_stale) or expired:
++        st.rerun()
++    st.caption('Validade reavaliada a cada minuto enquanto a sessão está ativa; atualização de cotações é manual.')
++monitor_validade()
+ gc.collect()
+ 
+ 
+@@ -613,7 +655,7 @@
+     if not np.isfinite(conf):
+         return "N/D"
+ 
+-    conf_txt = fmt_pct(conf)
++    conf_txt = fmt_pct(conf, 3 if 0.995 <= conf < 1 else 2)
+     partes = [f"Conf {conf_txt}"]
+ 
+     # Limiar solicitado apenas como aviso visual. A fórmula e a ordenação
+@@ -1318,7 +1360,7 @@
+         zipfile.ZIP_DEFLATED,
+     ) as z:
+         z.writestr(
+-            "radar_v3.csv",
++            "radar_v4.csv",
+             radar.to_csv(index=False).encode("utf-8-sig"),
+         )
+ 
+@@ -1367,12 +1409,13 @@
+ # ABAS
+ # ======================================================================================
+ 
+-tab1, tab2, tab3, tab4 = st.tabs(
++tab1, tab2, tab3, tab4, tab5 = st.tabs(
+     [
+         "Radar W1",
+         "Walls W2/W3",
+         "Detalhar ativo",
+         "Como funciona",
++        "Auditoria dos dados",
+     ]
+ )
+ 
+@@ -1407,7 +1450,7 @@
+         )
+ 
+     st.download_button(
+-        "Baixar CSVs do painel V3",
++        "Baixar CSVs do painel V4",
+         data=gerar_zip_csv(resultados),
+         file_name="garch_gex_painel_v3_dados.zip",
+         mime="application/zip",
+@@ -1533,6 +1576,10 @@
+     bloco = ativo_res["blocos"][bloco_nome]
+ 
+     st.markdown("#### Mapa de níveis")
++    if (bloco.get("metrics") or {}).get("quality", {}).get("eligible") is not True:
++        st.warning("GEX sem cobertura mínima validada: os níveis eventualmente exibidos são diagnósticos, não uma confluência válida.")
++    if not bloco.get("bandas"):
++        st.warning("Banda GARCH indisponível para este período.")
+     st.caption(
+         "O gráfico mostra as quatro bandas GARCH do período escolhido, Principal W1, "
+         "Secundária W2/W3, Preço atual, Spot GEX e Preço GARCH. "
+@@ -1728,3 +1775,31 @@
+         st.json(
+             worker_info
+         )
++
++
++with tab5:
++    st.subheader('Auditoria dos dados — V4')
++    st.caption('Cobertura é proporção do OI informado pelo PriceReport antes dos filtros. OI ausente não pode ser estimado. OpnIntrst é quantidade de contratos; o multiplicador monetário por série ainda exige homologação.')
++    st.warning('GEX líquido é proxy Calls−Puts, não exposição observada dos dealers. Selic plana não é curva DI; carry q=0, quando necessário, é hipótese explícita e não dado observado. Bandas civis GARCH e vencimentos GEX têm datas diferentes.')
++    meta = payload.get('gex_metadata', {})
++    st.write('Fonte e referência da taxa de juros:')
++    st.json(meta.get('risk_free_rate_source', {}))
++    st.write('Diagnóstico da unidade do OI (não comprova unidade contratual):')
++    st.json(meta.get('oi_diagnostic', {}))
++    st.write('Hash dos arquivos B3:')
++    st.json(meta.get('source_sha256', {}))
++    rows=[]
++    for asset,res in resultados.items():
++        for block,data in res.get('blocos',{}).items():
++            q=(data.get('metrics') or {}).get('quality',{})
++            bands=data.get('bandas') or {}
++            rows.append({'Ativo':asset,'Bloco':block,'GARCH válido':bool(bands),'GARCH início':str(bands.get('periodo_inicio','N/D')),'GARCH fim':str(bands.get('periodo_fim','N/D')),'Eventos societários':str(bands.get('eventos_periodo',{})),'OI antes':q.get('oi_before_filters'),'OI retido %':q.get('oi_retained_pct'),'OI com hipótese q=0 %':q.get('q_zero_oi_share_pct'),'GEX elegível':q.get('eligible',False),'Qualidade sobreviventes':q.get('label','N/D'),'Confluência disponível':data.get('principal') is not None or data.get('secundaria') is not None,'Cotação válida':quote_valid(res.get('Preço atual'),res.get('Momento preço atual')),'Cotação horário':str(res.get('Momento preço atual')),'Última registrada':res.get('Última cotação registrada'),'Último horário registrado':str(res.get('Horário última cotação registrada','')),'Erro GARCH':str(res.get('erros_garch',{}).get(data['config']['garch_periodo']) or '')})
++    audit=pd.DataFrame(rows)
++    st.dataframe(audit, hide_index=True, use_container_width=True)
++    st.download_button('Exportar auditoria CSV',audit.to_csv(index=False).encode('utf-8-sig'),'auditoria_dados_v4.csv','text/csv')
++    st.write("Funil de séries por ativo e horizonte (motivos podem se sobrepor):")
++    funnel=pd.DataFrame.from_dict(meta.get("universe_audit",{}),orient="index")
++    st.dataframe(funnel,use_container_width=True)
++    st.write('Universo descoberto e exclusões:')
++    st.json(payload.get('universe',{}))
++    st.caption('Backtest prospectivo: snapshots reais em .panel_cache/snapshots (retenção depende do ambiente; Cloud pode apagar disco). Não há estatísticas fabricadas.')
+--- V3/backtest_core.py
++++ V4/backtest_core.py
+@@ -0,0 +1,128 @@
++"""Prospective observation archive and matched touch statistics. No fabricated history.
++Run: python backtest_core.py --snapshots .panel_cache/snapshots --out results.csv
++"""
++from pathlib import Path
++import argparse
++import hashlib
++import json
++import math
++import pandas as pd
++import numpy as np
++from validation_core import calendar, completed_session, TZ, quote_valid
++from cache_manager import atomic_bytes
++
++DTE_MAX = {'30 dias':30,'90 dias':90,'180 dias':180}
++
++
++def archive_snapshot(payload, folder):
++    """Only actual structural runs; quote refresh does not create new observations."""
++    rows=[]
++    published=pd.Timestamp(payload['generated_at']).tz_convert(TZ)
++    for asset,res in payload['resultados'].items():
++        price=res.get('Preço atual')
++        if not quote_valid(price,res.get('Momento preço atual'),published):
++            continue
++        for block, data in res['blocos'].items():
++            bands=data.get('bandas') or {}
++            for layer in ('principal','secundaria'):
++                item=data.get(layer)
++                if not item:
++                    continue
++                low,high=float(item['Zona inferior']),float(item['Zona superior'])
++                if low <= price <= high:
++                    continue # already reached before observation begins
++                last=min(pd.Timestamp(bands['periodo_fim']),pd.Timestamp(payload['gex_reference_date'])+pd.Timedelta(days=DTE_MAX[data['config']['gex_horizonte']]))
++                rows.append({'asset':asset,'block':block,'layer':layer,'wall':item['Wall/Região GEX'],'rank':int(item['Rank Wall']),'side':item['Wall/Região GEX'].split()[0],'band':item['Banda GARCH'],'wall_price':float(item['Nível Wall/Região']),'band_price':float(item['Nível banda']),'low':low,'high':high,'price':float(price),'confluence_pct':float(item['Diferença Wall↔Banda %']),'until':last.date().isoformat(),'quote_time':str(res.get('Momento preço atual'))})
++    snapshot={'schema':1,'published':published.isoformat(),'gex_reference':str(payload['gex_reference_date']),'garch_reference':str(payload['garch_data_reference']),'core_hashes':payload['core_hashes'],'source_hashes':payload.get('gex_metadata',{}).get('source_sha256',{}),'rows':rows}
++    # First published observation per local day, no hindsight selection within day.
++    path=Path(folder)/f'{published.date().isoformat()}.json'
++    if rows and not path.exists():
++        atomic_bytes(path,json.dumps(snapshot,ensure_ascii=False,allow_nan=False).encode())
++    return path
++
++
++def evaluate_observation(row, prices, published, asof, sessions=10):
++    """Complete fixed window, next session onward; no selection on future outcomes."""
++    start=pd.Timestamp(published).tz_convert(TZ).tz_localize(None).normalize()+pd.Timedelta(days=1)
++    end=pd.Timestamp(row['until'])
++    if end < start:
++        return None,'horizonte encerrado'
++    expected=calendar().sessions_in_range(start,end)[:sessions]
++    if len(expected)<sessions:
++        return None,'horizonte insuficiente para janela fixa'
++    if expected[-1] > asof:
++        return None,'janela ainda não encerrada'
++    if prices.index.has_duplicates:
++        return None,'datas duplicadas'
++    if not {'Open','High','Low','Close','Stock Splits','Dividends'}.issubset(prices.columns):
++        return None,'OHLC/eventos ausentes'
++    # Splits after snapshot can retroactively change Yahoo historical nominal prices.
++    subsequent=prices.loc[prices.index>=start]
++    if subsequent['Stock Splits'].fillna(0).ne(0).any():
++        return None,'split posterior: escala de preço não reconciliada'
++    frame=prices.reindex(expected)
++    values=frame[['Open','High','Low','Close']].to_numpy(dtype=float)
++    if not np.isfinite(values).all() or (values<=0).any():
++        return None,'OHLC incompleto'
++    if frame[['Dividends','Stock Splits']].fillna(0).ne(0).any().any() or ('Capital Gains' in frame and frame['Capital Gains'].fillna(0).ne(0).any()):
++        return None,'evento societário na janela'
++    if (frame.High < frame[['Low','Open','Close']].max(axis=1)).any() or (frame.Low > frame[['High','Open','Close']].min(axis=1)).any():
++        return None,'OHLC incoerente'
++    low,high=row['low'],row['high']; p=row['price']; above=p>high
++    if not (above or p<low):
++        return None,'zona já alcançada na publicação'
++    def hit(lo,hi):
++        return (frame.High>=lo)&(frame.Low<=hi)
++    zone=hit(low,high); garch=hit(row['band_price'],row['band_price']); gex=hit(row['wall_price'],row['wall_price'])
++    idx=np.flatnonzero(zone.to_numpy())
++    reversal=None; break_close=None
++    if len(idx) and idx[0]<len(frame)-1:
++        # Descriptive end-of-window close relative to zone after first touched day.
++        last=float(frame.Close.iloc[-1]); reversal=bool(last>high if above else last<low); break_close=bool(last<low if above else last>high)
++    return {'touch_zone':bool(zone.any()),'touch_garch':bool(garch.any()),'touch_gex':bool(gex.any()),'first_touch':str(expected[idx[0]].date()) if len(idx) else None,'reversal_end_close':reversal,'break_end_close':break_close,'window_end':str(expected[-1].date()),'distance_zone_pct':100*min(abs(p-low),abs(p-high))/p,'distance_garch_pct':100*abs(p-row['band_price'])/p,'distance_gex_pct':100*abs(p-row['wall_price'])/p},None
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--snapshots',type=Path,default=Path('.panel_cache/snapshots'))
++    parser.add_argument('--out',type=Path,default=Path('backtest_results.csv'))
++    parser.add_argument('--sessions',type=int,default=10)
++    args=parser.parse_args()
++    if not 1<=args.sessions<=60: parser.error('sessions entre 1 e 60')
++    files=sorted(args.snapshots.glob('*.json'))
++    if not files:
++        print('Nenhum snapshot real disponível. Nenhuma estatística gerada.'); return 2
++    import yfinance as yf
++    snapshots=[json.loads(f.read_text()) for f in files]
++    asof=completed_session(); output=[]
++    observations=[(s,r) for s in snapshots for r in s['rows']]
++    for asset in sorted({r['asset'] for s,r in observations}):
++        items=[(s,r) for s,r in observations if r['asset']==asset]
++        start=min(pd.Timestamp(s['published']).tz_convert(TZ).date() for s,r in items)
++        try:
++            prices=yf.Ticker(asset+'.SA').history(start=str(start),end=str((asof+pd.Timedelta(days=1)).date()),interval='1d',auto_adjust=False,actions=True,timeout=20)
++            prices.index=pd.DatetimeIndex(prices.index).tz_localize(None).normalize()
++            error=None
++        except Exception as exc:
++            error=f'Yahoo: {type(exc).__name__}: {exc}'
++        for s,r in items:
++            values,reason=(None,error) if error else evaluate_observation(r,prices,s['published'],asof,args.sessions)
++            output.append({**r,'published':s['published'],'gex_reference':s['gex_reference'],'reason':reason,**(values or {})})
++    args.out.parent.mkdir(parents=True,exist_ok=True)
++    result=pd.DataFrame(output)
++    result.to_csv(args.out,index=False)
++    if result.empty or 'touch_zone' not in result:
++        print('Sem janelas reais completas; nenhuma taxa de sucesso calculada.'); return 2
++    valid=result.loc[result.reason.isna()].copy()
++    if valid.empty:
++        print('Sem janelas reais completas.'); return 2
++    summary=valid.groupby(['block','layer'],dropna=False).agg(n=('asset','size'),zone_touch=('touch_zone','mean'),garch_touch=('touch_garch','mean'),gex_touch=('touch_gex','mean'),reversal_n=('reversal_end_close','count'),reversal=('reversal_end_close','mean'),break_close=('break_end_close','mean')).reset_index()
++    summary.to_csv(args.out.with_name(args.out.stem+'_summary.csv'),index=False)
++    valid['conf_group']=pd.cut(valid['confluence_pct'],[-np.inf,1,2,np.inf],right=False,labels=['<1%','1–<2%','>=2%'])
++    detail=valid.groupby(['block','rank','side','band','conf_group'],observed=True,dropna=False).agg(n=('asset','size'),zone_touch=('touch_zone','mean'),garch_touch=('touch_garch','mean'),gex_touch=('touch_gex','mean'),reversal_n=('reversal_end_close','count'),reversal=('reversal_end_close','mean'),break_close=('break_end_close','mean'),mean_distance_zone_pct=('distance_zone_pct','mean')).reset_index()
++    detail.to_csv(args.out.with_name(args.out.stem+'_detail.csv'),index=False)
++    print(summary.to_string(index=False)); print('Taxas descritivas, amostras sobrepostas e distâncias diferentes; não provam vantagem preditiva.')
++    return 0
++
++if __name__=='__main__':
++    raise SystemExit(main())
+--- V3/cache_manager.py
++++ V4/cache_manager.py
+@@ -0,0 +1,91 @@
++"""Local trusted cache only. Never load user-provided pickle files."""
++import hashlib
++import math
++import os
++import pickle
++import tempfile
++from pathlib import Path
++import pandas as pd
++from filelock import FileLock
++
++CACHE_SCHEMA = 5
++PROJECT_VERSION = 'GARCH × GEX — CONFLUÊNCIA V4'
++MODULE_DIR = Path(__file__).resolve().parent
++CACHE_DIR = MODULE_DIR / '.panel_cache'
++LOCK_PATH = CACHE_DIR / 'worker.lock'
++CORE_FILES = ('gex_core.py','garch_core.py','confluence_core.py','panel_worker.py','validation_core.py','market_data.py','cache_manager.py','backtest_core.py','universe_core.py')
++
++def hashes(root=MODULE_DIR):
++    return {n: hashlib.sha256((root/n).read_bytes()).hexdigest() for n in CORE_FILES}
++
++def validate_payload(payload):
++    if not isinstance(payload,dict) or payload.get('cache_schema') != CACHE_SCHEMA:
++        raise ValueError('schema incompatível')
++    results = payload.get('resultados')
++    if not isinstance(results,dict) or not results:
++        raise ValueError('sem resultados')
++    for key in ('generated_at','gex_reference_date','garch_data_reference'):
++        if pd.isna(pd.Timestamp(payload[key])):
++            raise ValueError(f'{key} ausente')
++    for asset, res in results.items():
++        if asset != res.get('Ativo') or set(res.get('blocos',{})) != {'Mensal × 30D','Semestral × 90D','Semestral × 180D'}:
++            raise ValueError(f'resultado inconsistente: {asset}')
++        for name, block in res['blocos'].items():
++            for layer,ranks in (('principal',{1}),('secundaria',{2,3})):
++                item=block.get(layer)
++                if item is None:
++                    continue
++                try:
++                    spot=float(item['Spot GEX']); wall=float(item['Nível Wall/Região']); band=float(item['Nível banda']); conf=float(item['Diferença Wall↔Banda %'])
++                    if not all(math.isfinite(x) and x>0 for x in (spot,wall,band)) or not math.isclose(conf,abs(wall-band)/spot*100,rel_tol=1e-9,abs_tol=1e-10):
++                        raise ValueError('valores/fórmula inválidos')
++                    label=item['Wall/Região GEX']; band_label=item['Banda GARCH']; rank=int(item['Rank Wall'])
++                    if rank not in ranks or not ((label.startswith('Call ') and band_label in ('+1,5σ','+2σ')) or (label.startswith('Put ') and band_label in ('-1,5σ','-2σ'))):
++                        raise ValueError('pareamento inválido')
++                    quality=(block.get('metrics') or {}).get('quality',{})
++                    if quality.get('eligible') is not True or not block.get('bandas'):
++                        raise ValueError('fonte do bloco não elegível')
++                except (ValueError,TypeError,KeyError,OverflowError) as exc:
++                    raise ValueError(f'{asset} {name} {layer}: {exc}') from exc
++    if not valid_blocks(payload):
++        raise ValueError('nenhum bloco de confluência elegível')
++    return payload
++
++def valid_blocks(payload):
++    return {(a,b,k) for a,r in payload.get('resultados',{}).items() for b,v in r.get('blocos',{}).items() for k in ('principal','secundaria') if v.get(k) is not None}
++
++def read_cache(path):
++    with Path(path).open('rb') as f:
++        return validate_payload(pickle.load(f))
++
++def atomic_bytes(path, data):
++    path = Path(path); path.parent.mkdir(parents=True,exist_ok=True)
++    fd, name = tempfile.mkstemp(prefix=path.name+'.', suffix='.part', dir=path.parent)
++    try:
++        with os.fdopen(fd,'wb') as f:
++            f.write(data); f.flush(); os.fsync(f.fileno())
++        os.replace(name,path)
++    finally:
++        Path(name).unlink(missing_ok=True)
++
++def save_cache(payload,path,*,quotes_only=False):
++    path=Path(path)
++    validate_payload(payload)
++    if path.exists():
++        try:
++            old=read_cache(path)
++        except Exception:
++            old=None
++        if old is not None:
++            if pd.Timestamp(payload['gex_reference_date']) < pd.Timestamp(old['gex_reference_date']):
++                raise ValueError('base regressiva; cache preservado')
++            same = pd.Timestamp(payload['gex_reference_date']) == pd.Timestamp(old['gex_reference_date']) and pd.Timestamp(payload['garch_data_reference']) == pd.Timestamp(old['garch_data_reference'])
++            if same and old.get('core_hashes') == payload.get('core_hashes') and valid_blocks(old)-valid_blocks(payload):
++                raise ValueError('atualização perdeu blocos válidos da mesma referência; cache preservado')
++            if not quotes_only:
++                atomic_bytes(path.with_name(path.stem+'.previous.pkl'), path.read_bytes())
++    atomic_bytes(path,pickle.dumps(payload,protocol=pickle.HIGHEST_PROTOCOL))
++
++def worker_lock():
++    CACHE_DIR.mkdir(parents=True,exist_ok=True)
++    return FileLock(str(LOCK_PATH),timeout=0)
+--- V3/confluence_core.py
++++ V4/confluence_core.py
+@@ -403,7 +403,7 @@
+     - Confluência % continua |Wall-Banda| / Spot GEX × 100;
+     - Distância do mercado à zona continua usando somente o Preço atual.
+     """
+-    if bandas is None or metrics is None:
++    if bandas is None or metrics is None or metrics.get("quality", {}).get("eligible") is False:
+         return [], []
+ 
+     spot = numero_seguro(metrics.get("spot"))
+@@ -529,7 +529,7 @@
+     bandas: dict[str, Any] = {}
+     erros: dict[str, Any] = {}
+ 
+-    for periodo in ("MENSAL", "SEMESTRAL", "ANUAL"):
++    for periodo in (("ANUAL",) if garch.eh_cripto(ativo) else ("MENSAL", "SEMESTRAL", "ANUAL")):
+         try:
+             bandas[periodo] = garch.calcular_bandas_periodo(
+                 ativo,
+@@ -545,7 +545,8 @@
+             erros[periodo] = f"{type(exc).__name__}: {exc}"
+ 
+     return {
+-        "ok": True,
++        "ok": any(b is not None for b in bandas.values()),
++        "historico": {"fonte":"Yahoo Finance OHLC diário", "observacoes":len(historico), "inicio":str(historico.index[0]), "fim":str(historico.index[-1]), "sha256_hash_pandas":__import__("hashlib").sha256(pd.util.hash_pandas_object(historico,index=True).to_numpy().tobytes()).hexdigest()} if isinstance(historico,pd.DataFrame) and not historico.empty else {},
+         "preco": float(preco_atual),
+         "intervalo": intervalo,
+         "momento": momento,
+@@ -651,6 +652,9 @@
+             "secundaria": melhor_comparacao_v3(comps_s),
+         }
+ 
++    retorno["historico_garch"] = garch_resultado.get("historico", {})
++    retorno["bandas_garch"] = garch_resultado.get("bandas", {})
++    retorno["erros_garch"] = garch_resultado.get("erros", {})
+     retorno["anual"] = resultado_anual_garch(
+         preco_garch,
+         garch_resultado.get("bandas", {}).get("ANUAL"),
+@@ -762,3 +766,22 @@
+             na_position="last",
+         ).reset_index(drop=True)
+     return df
++
++
++def atualizar_preco_resultado(resultado, quote):
++    """Update only independent quote and derived zone metrics, preserving structural values."""
++    preco = numero_seguro(quote.get('preco'))
++    fonte = quote.get('fonte') or 'N/D'
++    momento = quote.get('momento', pd.NaT)
++    fields = {'Preço atual': preco, 'Fonte preço atual': fonte, 'Momento preço atual': momento}
++    resultado.update(fields)
++    for bloco in resultado.get('blocos', {}).values():
++        for suffix in ('principal','secundaria'):
++            for regiao in bloco.get('regioes_'+suffix, []):
++                regiao.update(fields)
++            comps = bloco.get('comparacoes_'+suffix, [])
++            for item in comps:
++                item.update(fields)
++                item.update(metricas_zona_v3(preco, item['Nível banda'], item['Nível Wall/Região'], item['Spot GEX']))
++            bloco[suffix] = melhor_comparacao_v3(comps)
++    return resultado
+--- V3/garch_core.py
++++ V4/garch_core.py
+@@ -8,13 +8,11 @@
+ from zoneinfo import ZoneInfo
+ import numpy as np
+ import pandas as pd
+-import yfinance as yf
+-from arch import arch_model
+ try:
+     import exchange_calendars as xcals
+ except Exception:
+     xcals = None
+-warnings.filterwarnings("ignore")
++from validation_core import validate_fit, validate_history, completed_session, quote_valid
+ CAL_B3 = None
+ ERRO_CALENDARIO_B3 = None
+ if xcals is not None:
+@@ -267,6 +265,7 @@
+         'moeda': 'BRL'
+     }
+ }
++ATIVOS["BTC-USD"] = {"nome":"Bitcoin", "setor":"Cripto", "mercado":"CRIPTO", "moeda":"USD"}
+ HISTORICO_ANOS = 10
+ 
+ MIN_OBSERVACOES = 500
+@@ -315,6 +314,7 @@
+     histórico de 10 anos, intervalo diário, auto_adjust=False, OHLC obrigatório
+     e mínimo de observações. Nenhuma fórmula ou parâmetro do GARCH é alterado.
+     """
++    import yfinance as yf
+     ticker = ticker_yahoo(codigo)
+     obrigatorias = ['Open', 'High', 'Low', 'Close']
+     agora = agora_local().normalize()
+@@ -334,7 +334,12 @@
+         colunas = obrigatorias.copy()
+         if 'Adj Close' in df.columns:
+             colunas.append('Adj Close')
+-
++        else:
++            raise ValueError(f'{origem}: Adj Close ausente')
++
++        for action in ('Stock Splits', 'Dividends', 'Capital Gains'):
++            if action in df.columns:
++                colunas.append(action)
+         df = df[colunas].copy()
+         indice = pd.to_datetime(df.index)
+ 
+@@ -344,7 +349,10 @@
+             pass
+ 
+         df.index = indice
+-        df = df.dropna(subset=obrigatorias).sort_index()
++        df = df.sort_index()
++        ultimo = (pd.Timestamp.now(tz='UTC').tz_localize(None).normalize() - pd.Timedelta(days=1)) if eh_cripto(codigo) else completed_session()
++        df = df.loc[df.index.normalize() <= ultimo]
++        validate_history(df, crypto=eh_cripto(codigo))
+ 
+         if len(df) < MIN_OBSERVACOES:
+             raise ValueError(
+@@ -360,9 +368,10 @@
+             period=f'{HISTORICO_ANOS}y',
+             interval='1d',
+             auto_adjust=False,
+-            actions=False,
++            actions=True,
+             progress=False,
+             threads=False,
++            timeout=20,
+         )
+ 
+     def ticker_history() -> pd.DataFrame:
+@@ -370,7 +379,8 @@
+             period=f'{HISTORICO_ANOS}y',
+             interval='1d',
+             auto_adjust=False,
+-            actions=False,
++            actions=True,
++            timeout=20,
+         )
+ 
+     def download_datas() -> pd.DataFrame:
+@@ -380,9 +390,10 @@
+             end=fim,
+             interval='1d',
+             auto_adjust=False,
+-            actions=False,
++            actions=True,
+             progress=False,
+             threads=False,
++            timeout=20,
+         )
+ 
+     tentativas = [
+@@ -412,16 +423,25 @@
+     )
+ 
+ def baixar_preco_mais_recente(codigo: str, historico: pd.DataFrame) -> tuple[float, str, pd.Timestamp]:
++    import yfinance as yf
+     ticker = ticker_yahoo(codigo)
+     tentativas = [('1d', '1m'), ('5d', '5m')]
+     for periodo, intervalo in tentativas:
+         try:
+-            df = yf.download(ticker, period=periodo, interval=intervalo, auto_adjust=False, actions=False, prepost=False, progress=False, threads=False)
++            df = yf.download(ticker, period=periodo, interval=intervalo, auto_adjust=False, actions=True, prepost=False, progress=False, threads=False, timeout=15)
+             df = achatar_colunas(df)
+             if not df.empty and 'Close' in df.columns:
+                 serie = pd.to_numeric(df['Close'], errors='coerce').dropna()
+                 if not serie.empty:
+-                    return (float(serie.iloc[-1]), intervalo, normalizar_timestamp(serie.index[-1]))
++                    serie = serie.sort_index()
++                    if eh_cripto(codigo):
++                        t = pd.Timestamp(serie.index[-1])
++                        t = t.tz_localize('UTC') if t.tzinfo is None else t
++                        valid = 0 <= (pd.Timestamp.now(tz='UTC')-t).total_seconds() <= 1800 and np.isfinite(serie.iloc[-1]) and serie.iloc[-1] > 0
++                    else:
++                        valid = quote_valid(serie.iloc[-1], serie.index[-1])
++                    if valid:
++                        return (float(serie.iloc[-1]), intervalo, normalizar_timestamp(serie.index[-1]))
+         except Exception:
+             pass
+     preco = float(historico['Close'].iloc[-1])
+@@ -480,7 +500,7 @@
+                 return int(len(sessoes))
+         except Exception:
+             pass
+-    return max(1, len(pd.bdate_range(inicio, fim)))
++    raise ValueError('Calendário BVMF indisponível ou fora da cobertura')
+ 
+ def dias_corridos_no_periodo(tipo: str, inicio: Any) -> int:
+     inicio = inicio_periodo(tipo, inicio).normalize()
+@@ -503,17 +523,22 @@
+     raw_close = treino['Close'].astype(float).dropna()
+     preco_base = float(raw_close.iloc[-1])
+     data_base = raw_close.index[-1]
+-    if 'Adj Close' in treino.columns and treino['Adj Close'].notna().sum() > 0:
++    esperado = data_corte - pd.Timedelta(days=1) if eh_cripto(codigo) else pd.Timestamp(CAL_B3.date_to_session(data_corte - pd.Timedelta(days=1), direction='previous')).tz_localize(None)
++    if data_base.normalize() != esperado.normalize():
++        raise ValueError('Último fechamento anterior ao início do período ausente')
++    if 'Adj Close' in treino.columns and treino['Adj Close'].notna().all():
+         serie_retorno = treino['Adj Close'].astype(float).dropna()
+     else:
+-        serie_retorno = raw_close
++        raise ValueError('Série de retornos ajustada ausente/incompleta')
+     retornos = 100.0 * np.log(serie_retorno / serie_retorno.shift(1))
+     retornos = retornos.replace([np.inf, -np.inf], np.nan).dropna()
+     if len(retornos) < MIN_OBSERVACOES:
+         raise ValueError(f'Retornos insuficientes para GARCH(2,2): {len(retornos)}.')
++    from arch import arch_model
+     modelo = arch_model(retornos, mean='Constant', vol='GARCH', p=2, o=0, q=2, dist=DISTRIBUICAO_GARCH, rescale=False)
+     ajuste = modelo.fit(disp='off', show_warning=False, options={'maxiter': 1000})
+-    resultado = {'ajuste': ajuste, 'preco_base': preco_base, 'data_base': data_base, 'data_corte': data_corte, 'convergencia': int(getattr(ajuste, 'convergence_flag', 0))}
++    validate_fit(ajuste)
++    resultado = {'ajuste': ajuste, 'preco_base': preco_base, 'data_base': data_base, 'data_corte': data_corte, 'convergencia': int(ajuste.convergence_flag), 'treino_n': len(retornos), 'treino_inicio': str(retornos.index[0]), 'treino_fim': str(retornos.index[-1]), 'parametros': {str(k):float(v) for k,v in ajuste.params.items()}}
+     ajustes_cache[chave] = resultado
+     return resultado
+ 
+@@ -530,9 +555,26 @@
+     if len(variancias) != horizonte or not np.all(np.isfinite(variancias)) or np.any(variancias < 0):
+         raise ValueError(f'Previsão de variância inválida para {tipo.lower()}.')
+     variancia_periodo = float(np.sum(variancias))
++    if not np.isfinite(variancia_periodo) or variancia_periodo <= 0:
++        raise ValueError("Variância acumulada inválida")
+     sigma_periodo = math.sqrt(variancia_periodo) / 100.0
+     preco_base = base['preco_base']
+-    resultado = {'codigo': codigo, 'tipo': tipo, 'rotulo': rotulo_periodo(tipo, periodo_inicio), 'periodo_inicio': periodo_inicio, 'periodo_fim': fim_periodo(tipo, periodo_inicio), 'data_base': base['data_base'], 'preco_base': preco_base, 'sigma': sigma_periodo, 'vol_pct': sigma_periodo * 100.0, 'menos_2': preco_base * math.exp(-2.0 * sigma_periodo), 'menos_15': preco_base * math.exp(-1.5 * sigma_periodo), 'mais_15': preco_base * math.exp(1.5 * sigma_periodo), 'mais_2': preco_base * math.exp(2.0 * sigma_periodo), 'horizonte': horizonte, 'unidade_horizonte': unidade, 'convergencia': base['convergencia']}
++    # Close histórico do Yahoo costuma ser ajustado por splits. Não misturar
++    # escalas sem reconciliação explícita. Dividendos são informados, mas mantemos
++    # as bandas nominais originais (não são previsão de retorno total).
++    eventos_periodo = {}
++    if not eh_cripto(codigo):
++        if 'Stock Splits' not in historico or 'Dividends' not in historico:
++            raise ValueError('Eventos societários não informados pela fonte')
++        eventos = historico.loc[historico.index >= periodo_inicio]
++        for col in ('Stock Splits','Dividends','Capital Gains'):
++            if col in eventos:
++                eventos_periodo[col] = int(eventos[col].fillna(0).ne(0).sum())
++        if eventos_periodo.get('Stock Splits',0):
++            raise ValueError('Split/grupamento no período; escala nominal não homologada')
++    resultado = {'codigo': codigo, 'tipo': tipo, 'rotulo': rotulo_periodo(tipo, periodo_inicio), 'periodo_inicio': periodo_inicio, 'periodo_fim': fim_periodo(tipo, periodo_inicio), 'data_base': base['data_base'], 'preco_base': preco_base, 'sigma': sigma_periodo, 'vol_pct': sigma_periodo * 100.0, 'menos_2': preco_base * math.exp(-2.0 * sigma_periodo), 'menos_15': preco_base * math.exp(-1.5 * sigma_periodo), 'mais_15': preco_base * math.exp(1.5 * sigma_periodo), 'mais_2': preco_base * math.exp(2.0 * sigma_periodo), 'horizonte': horizonte, 'unidade_horizonte': unidade, 'convergencia': base['convergencia'], 'eventos_periodo': eventos_periodo, 'treino_n':base['treino_n'], 'treino_inicio':base['treino_inicio'], 'treino_fim':base['treino_fim'], 'parametros':base['parametros']}
++    if not all(np.isfinite(resultado[k]) and resultado[k] > 0 for k in ("menos_2","menos_15","mais_15","mais_2")):
++        raise ValueError("Bandas não finitas ou não positivas")
+     bandas_cache[chave] = resultado
+     return resultado
+ 
+--- V3/gex_core.py
++++ V4/gex_core.py
+@@ -30,7 +30,8 @@
+ from scipy.optimize import brentq
+ from scipy.stats import norm
+ 
+-warnings.filterwarnings("ignore")
++from validation_core import calendar, MAX_REL_SPREAD, MIN_OI_COVERAGE
++from market_data import selic_for_date
+ pd.set_option("display.max_columns", 100)
+ pd.set_option("display.width", 220)
+ pd.set_option("display.float_format", lambda x: f"{x:,.4f}")
+@@ -48,10 +49,8 @@
+ from lxml import etree
+ from scipy.optimize import brentq
+ 
+-# Universo B3 monitorado.
+-# Mantemos BOVA11, que já fazia parte do GEX, e acrescentamos todos os ativos B3
+-# mostrados no painel GARCH. BTC-USD fica apenas na camada de exibição porque o
+-# motor GEX desta versão usa exclusivamente opções negociadas na B3.
++# Lista histórica usada apenas para metadados; o universo V4 vem do cadastro B3.
++# BTC-USD fica apenas no GARCH anual.
+ ATIVOS_B3 = [
+      "PSSA3",
+     "BBSE3",
+@@ -157,7 +156,7 @@
+ 
+ # Hipótese plana já usada e validada no protótipo.
+ # Está concentrada em uma única configuração para futura troca por curva DI.
+-TAXA_LIVRE_RISCO_ANUAL = 0.1415
++TAXA_LIVRE_RISCO_ANUAL = float("nan")  # definido por SGS 1178 antes do cálculo real
+ 
+ # Faixa de cenário do Gamma Flip.
+ FAIXA_FLIP_INFERIOR = 0.70
+@@ -303,6 +302,8 @@
+                     1024 * 1024
+                 ):
+                     if chunk:
++                        if output.tell() + len(chunk) > 1024**3:
++                            raise ValueError("Download excede limite de 1 GiB")
+                         output.write(chunk)
+ 
+         if (
+@@ -369,9 +370,12 @@
+     archive,
+     destination,
+     depth=0,
++    _budget=None,
+ ):
++    if _budget is None:
++        _budget = [0, 0]
+     if depth > 5:
+-        return []
++        raise ValueError("ZIP: profundidade máxima excedida")
+ 
+     archive = Path(archive)
+     destination = Path(destination)
+@@ -403,7 +407,15 @@
+                 if not safe_name:
+                     continue
+ 
++                if safe_name in {".", ".."} or "\\" in safe_name:
++                    raise ValueError("ZIP: nome inválido")
++                _budget[0] += info.file_size
++                _budget[1] += 1
++                if _budget[0] > 3 * 1024**3 or _budget[1] > 1000:
++                    raise ValueError("ZIP: limite de extração excedido")
+                 target = subdir / safe_name
++                if target.exists():
++                    raise ValueError("ZIP: nome duplicado")
+ 
+                 with (
+                     zf.open(info) as source,
+@@ -419,6 +431,7 @@
+                         target,
+                         subdir,
+                         depth + 1,
++                        _budget,
+                     )
+                 )
+ 
+@@ -429,10 +442,8 @@
+ 
+ def xml_creation_time(path):
+     path = Path(path)
+-    text = (
+-        path.read_bytes()[:20000]
+-        .decode("utf-8", errors="ignore")
+-    )
++    with path.open("rb") as handle:
++        text = handle.read(20000).decode("utf-8", errors="ignore")
+ 
+     match = re.search(
+         r"<CreDtAndTm>(.*?)</CreDtAndTm>",
+@@ -1147,11 +1158,13 @@
+     """
+     ns = "{urn:bvmf.100.02.xsd}"
+     started = time.time()
++    # IDs resolvidos pelo cadastro real, sem lista fixa de tickers.
+     monitored_assets = set(ATIVOS_PILOTO)
+ 
+-    # Só precisamos resolver IDs dos 21 ativos-objeto monitorados. Guardar o mapa
+-    # de todos os ~200 mil instrumentos aumentava o pico/RSS sem alterar o resultado.
++    # Mapeia apenas tickers de formato compatível com o universo à vista.
+     ticker_by_id = {}
++    spot_factors = {}
++    spot_currencies = {}
+     instrument_count = 0
+ 
+     context = etree.iterparse(
+@@ -1159,7 +1172,9 @@
+         events=("end",),
+         tag=ns + "Instrm",
+         huge_tree=True,
+-        recover=True,
++        recover=False,
++        no_network=True,
++        resolve_entities=False,
+     )
+ 
+     for _, element in context:
+@@ -1177,8 +1192,15 @@
+             else None
+         )
+ 
+-        if instrument_id and ticker in monitored_assets:
++        if instrument_id and ticker and (ticker in monitored_assets or re.fullmatch(r"[A-Z]{4}[0-9]{1,2}", ticker)):
++            # Código compatível com ação/unit/ETF/BDR; elegibilidade exige opção vinculada.
++            if instrument_id in ticker_by_id and ticker_by_id[instrument_id] != ticker:
++                raise ValueError("ID de instrumento com tickers conflitantes")
+             ticker_by_id[instrument_id] = ticker
++            factor = element.find(f".//{ns}PricFctr")
++            currency = element.find(f".//{ns}TradgCcy")
++            spot_factors[instrument_id] = factor.text.strip() if factor is not None and factor.text else None
++            spot_currencies[instrument_id] = currency.text.strip() if currency is not None and currency.text else None
+ 
+         element.clear()
+         while element.getprevious() is not None:
+@@ -1209,6 +1231,10 @@
+         "underlying_id",
+         "underlying_ticker",
+         "record_type",
++        "spot_price_factor",
++        "spot_currency",
++        "option_currency",
++        "contract_multiplier",
+     ]
+     option_records = []
+ 
+@@ -1217,7 +1243,9 @@
+         events=("end",),
+         tag=ns + "Instrm",
+         huge_tree=True,
+-        recover=True,
++        recover=False,
++        no_network=True,
++        resolve_entities=False,
+     )
+ 
+     for _, element in context:
+@@ -1293,6 +1321,10 @@
+                             underlying_id,
+                             underlying_ticker,
+                             record_type,
++                            spot_factors.get(underlying_id),
++                            spot_currencies.get(underlying_id),
++                            opt_text("TradgCcy") or (element.find(f".//{ns}TradgCcy").text if element.find(f".//{ns}TradgCcy") is not None else None),
++                            opt_text("CtrctMltplr"),
+                         )
+                     )
+ 
+@@ -1301,7 +1333,7 @@
+             del element.getparent()[0]
+ 
+     del context
+-    del ticker_by_id
++    del ticker_by_id, spot_factors, spot_currencies
+     gc.collect()
+ 
+     options = pd.DataFrame.from_records(
+@@ -1312,13 +1344,11 @@
+     gc.collect()
+ 
+     if not options.empty:
+-        options.drop_duplicates(
+-            "instrument_id",
+-            keep="last",
+-            inplace=True,
+-        )
+-
+-        for column in ("strike", "contract_size", "price_factor"):
++        options.drop_duplicates(inplace=True)
++        if options["instrument_id"].isna().any() or options["instrument_id"].duplicated().any():
++            raise ValueError("Cadastro de opções com ID ausente/conflitante")
++
++        for column in ("strike", "contract_size", "price_factor", "spot_price_factor", "contract_multiplier"):
+             options[column] = pd.to_numeric(
+                 options[column],
+                 errors="coerce",
+@@ -1422,7 +1452,9 @@
+         events=("end",),
+         tag=ns + "PricRpt",
+         huge_tree=True,
+-        recover=True,
++        recover=False,
++        no_network=True,
++        resolve_entities=False,
+     )
+ 
+     for _, element in context:
+@@ -1438,7 +1470,7 @@
+                 (
+                     instrument_id,
+                     value(element, "TckrSymb"),
+-                    value(element, "Dt"),
++                    child_text(element, f"./{ns}TradDt/{ns}Dt"),
+                     value(element, "OpnIntrst"),
+                     value(element, "BestBidPric"),
+                     value(element, "BestAskPric"),
+@@ -1493,11 +1525,9 @@
+         errors="coerce",
+     )
+ 
+-    prices.drop_duplicates(
+-        "instrument_id",
+-        keep="last",
+-        inplace=True,
+-    )
++    prices.drop_duplicates(inplace=True)
++    if prices["instrument_id"].duplicated().any():
++        raise ValueError("PriceReport com ID duplicado e registros conflitantes")
+     prices.reset_index(drop=True, inplace=True)
+     gc.collect()
+ 
+@@ -1538,6 +1568,12 @@
+             if pd.notna(x)
+         }
+ 
++    import csv
++    with Path(path).open("r", encoding="utf-8-sig", errors="strict") as f:
++        header = next(csv.reader(f,delimiter=";"), [])
++    # PE tradicional possui primeira linha de cabeçalho/data; validação completa de layout pendente.
++    if not header:
++        raise ValueError("PE sem cabeçalho")
+     read_kwargs = dict(
+         filepath_or_buffer=path,
+         sep=";",
+@@ -1592,13 +1628,10 @@
+         errors="coerce",
+     )
+ 
+-    return (
+-        frame.drop_duplicates(
+-            "symbol",
+-            keep="last",
+-        )
+-        .reset_index(drop=True)
+-    )
++    frame = frame.drop_duplicates()
++    if frame["symbol"].isna().any() or frame["symbol"].duplicated().any():
++        raise ValueError("PE com símbolo ausente/conflitante")
++    return frame.reset_index(drop=True)
+ 
+ 
+ def build_market_base(
+@@ -1607,6 +1640,9 @@
+     reference,
+     selected_date,
+ ):
++    selected_ts = pd.Timestamp(selected_date).normalize()
++    if prices.empty or not prices["price_date"].dt.normalize().eq(selected_ts).all():
++        raise ValueError("PriceReport vazio ou com datas divergentes da sessão")
+     option_prices = prices.rename(
+         columns={
+             "price_symbol": "option_price_symbol",
+@@ -1664,9 +1700,19 @@
+         validate="1:1",
+     )
+ 
++    # PE é reconciliado por símbolo, strike e vencimento; referência incompatível não é usada.
++    pe_type = merged["reference_option_type"].str.upper().str.strip().replace({"P":"PUT","PUTT":"PUT","C":"CALL"})
++    pe_style = merged["reference_option_style"].str.upper().str.strip().replace({"E":"EURO","A":"AMER"})
++    ref_ok = (pe_type.eq(merged["option_type"].replace({"PUTT":"PUT"})).fillna(False)
++              & pe_style.eq(merged["option_style"]).fillna(False)
++              & merged["reference_maturity_date"].eq(merged["maturity_date"])
++              & np.isclose(merged["reference_strike"], merged["strike"], atol=0.0001, rtol=0))
++    merged.loc[~ref_ok, ["theoretic_price", "published_volatility"]] = np.nan
++    mid = (merged["option_best_bid"] + merged["option_best_ask"]) / 2
+     valid_mid = (
+         merged["option_best_bid"].gt(0)
+-        & merged["option_best_ask"].gt(
++        & ((merged["option_best_ask"] - merged["option_best_bid"]) / mid).le(MAX_REL_SPREAD)
++        & merged["option_best_ask"].ge(
+             merged["option_best_bid"]
+         )
+     )
+@@ -1696,6 +1742,7 @@
+     mask = (
+         merged["selected_option_price"].isna()
+         & merged["option_last_price"].gt(0)
++        & merged["option_trade_count"].gt(0)
+     )
+     merged.loc[
+         mask,
+@@ -1712,6 +1759,7 @@
+     mask = (
+         merged["selected_option_price"].isna()
+         & merged["option_average_price"].gt(0)
++        & merged["option_trade_count"].gt(0)
+     )
+     merged.loc[
+         mask,
+@@ -1742,12 +1790,13 @@
+     ] = "premio_referencia_b3"
+ 
+     merged["selected_spot_price"] = (
+-        merged["spot_last_price"]
++        merged["spot_last_price"].where(merged["spot_last_price"].gt(0) & merged["spot_trade_count"].gt(0))
+     )
+ 
+     mask = (
+         merged["selected_spot_price"].isna()
+         & merged["spot_average_price"].gt(0)
++        & merged["spot_trade_count"].gt(0)
+     )
+     merged.loc[
+         mask,
+@@ -1759,7 +1808,8 @@
+ 
+     spot_mid_valid = (
+         merged["spot_best_bid"].gt(0)
+-        & merged["spot_best_ask"].gt(
++        & ((merged["spot_best_ask"] - merged["spot_best_bid"])/((merged["spot_best_ask"] + merged["spot_best_bid"])/2)).le(MAX_REL_SPREAD)
++        & merged["spot_best_ask"].ge(
+             merged["spot_best_bid"]
+         )
+     )
+@@ -1783,9 +1833,7 @@
+         ]
+     ) / 2.0
+ 
+-    selected_ts = pd.Timestamp(
+-        selected_date
+-    )
++    selected_ts = pd.Timestamp(selected_date).normalize()
+ 
+     merged["is_not_expired"] = (
+         merged["maturity_date"].notna()
+@@ -1816,38 +1864,59 @@
+         merged["selected_option_price"].gt(0)
+     )
+ 
++    # Denominador anterior aos filtros de preço, IV, tipo e moneyness.
++    merged["calendar_days"] = (merged["maturity_date"] - selected_ts).dt.days
++    oi_mask = merged["calendar_days"].between(1, MAX_DIAS_ATE_VENCIMENTO) & merged["open_interest"].gt(0) & np.isfinite(merged["open_interest"])
++    merged["dte_bucket"] = pd.cut(merged["calendar_days"], bins=[0,30,60,90,180], labels=["30 dias","60 dias","90 dias","180 dias"])
++    coverage = merged.loc[oi_mask].groupby(["underlying_ticker","dte_bucket"], observed=True)["open_interest"].sum()
++    oi_checks = merged.loc[oi_mask & merged["option_traded_quantity"].gt(0) & merged["option_average_price"].gt(0) & merged["option_financial_volume"].gt(0)]
++    ratios = oi_checks["option_financial_volume"] / (oi_checks["option_traded_quantity"] * oi_checks["option_average_price"])
++    oi_diagnostic = {"sample_count": int(len(ratios)), "median_financial_to_qty_price": float(ratios.median()) if len(ratios) else None, "status": "OpnIntrst = quantidade de contratos em aberto (BVBG.086, campo 5.4). Multiplicador financeiro não homologado; razão de volume é apenas diagnóstico"}
+     merged["usable_for_gex"] = (
+         merged["is_not_expired"]
++        & (merged["trading_start_date"].isna() | merged["trading_start_date"].le(selected_ts))
++        & (merged["trading_end_date"].isna() | merged["trading_end_date"].ge(selected_ts))
+         & merged["has_positive_open_interest"]
+         & merged["has_selected_option_price"]
+         & merged["has_spot_price"]
+         & merged["strike"].gt(0)
+-        & merged["contract_size"].gt(0)
+-    )
+-
+-    usable = merged[
+-        merged["usable_for_gex"]
+-    ].copy()
++        & merged["spot_price_factor"].eq(1)
++        & merged["spot_currency"].eq("BRL")
++        & merged["option_currency"].eq("BRL")
++        & merged["price_factor"].eq(1)  # somente cotação por unidade; outros fatores exigem normalização homologada
++        & np.isfinite(merged["open_interest"])
++        & np.isfinite(merged["strike"])
++        & np.isfinite(merged["selected_spot_price"])
++        & np.isfinite(merged["selected_option_price"])
++        & merged["option_type"].isin(["CALL","PUT","PUTT"])
++        & merged["option_style"].isin(["EURO","AMER"])
++    )
++
++    universe_audit = {}
++    for (asset,bucket), group in merged.loc[merged["calendar_days"].between(1,MAX_DIAS_ATE_VENCIMENTO)].groupby(["underlying_ticker","dte_bucket"],observed=True):
++        oi = group["open_interest"]
++        universe_audit[f"{asset}|{bucket}"] = {
++            "series_catalog":int(len(group)), "series_without_oi":int(oi.isna().sum()),
++            "series_positive_oi":int(oi.gt(0).sum()), "series_price_missing":int((~group["has_selected_option_price"]).sum()),
++            "series_spot_missing":int((~group["has_spot_price"]).sum()),
++            "series_factor_or_currency_unsupported":int((~(group["price_factor"].eq(1)&group["spot_price_factor"].eq(1)&group["spot_currency"].eq("BRL")&group["option_currency"].eq("BRL"))).sum()),
++            "series_type_or_style_unsupported":int((~(group["option_type"].isin(["CALL","PUT","PUTT"]) & group["option_style"].isin(["EURO","AMER"]))).sum()),
++            "series_after_input_filter":int(group["usable_for_gex"].sum()),
++        }
++    usable = merged[merged["usable_for_gex"]].copy()
+ 
+     usable["calendar_days"] = (
+         usable["maturity_date"]
+         - selected_ts
+     ).dt.days
+ 
+-    usable["business_days"] = (
+-        usable["maturity_date"]
+-        .apply(
+-            lambda maturity: (
+-                np.busday_count(
+-                    selected_ts.date(),
+-                    maturity.date(),
+-                )
+-                if pd.notna(maturity)
+-                and maturity > selected_ts
+-                else 0
+-            )
+-        )
+-    )
++    c = calendar()
++    # BSM: sessões após a data-base até o vencimento inclusive (zero no dia-base).
++    counts = {}
++    for maturity in usable["maturity_date"].dropna().unique():
++        maturity = pd.Timestamp(maturity)
++        counts[maturity] = len(c.sessions_in_range(selected_ts + pd.Timedelta(days=1), maturity)) if maturity > selected_ts else 0
++    usable["business_days"] = usable["maturity_date"].map(counts)
+ 
+     usable["time_years"] = (
+         usable["business_days"]
+@@ -1870,6 +1939,10 @@
+         )
+     ].copy()
+ 
++    usable = usable.loc[usable["business_days"].gt(0)].copy()
++    usable.attrs["oi_before_filters"] = {f"{asset}|{bucket}": float(v) for (asset,bucket),v in coverage.items()}
++    usable.attrs["oi_diagnostic"] = oi_diagnostic
++    usable.attrs["universe_audit"] = universe_audit
+     return usable
+ 
+ 
+@@ -1922,6 +1995,8 @@
+     volatility,
+     option_type,
+ ):
++    if option_type not in {"CALL", "PUT"}:
++        return np.nan
+     values = [
+         spot,
+         strike,
+@@ -2003,6 +2078,8 @@
+     dividend_yield,
+     option_type,
+ ):
++    if option_type not in {"CALL", "PUT"}:
++        return np.nan
+     values = [
+         option_price,
+         spot,
+@@ -2333,6 +2410,7 @@
+                     0.50,
+                 )
+             )
++            forward_price = spot * math.exp((TAXA_LIVRE_RISCO_ANUAL - dividend_yield) * time_years)
+             source = "put_call_parity"
+         else:
+             forward_price = np.nan
+@@ -2407,10 +2485,7 @@
+         )
+     )
+ 
+-    forward_table.loc[
+-        missing,
+-        "forward_source",
+-    ] = "asset_q_fallback"
++    forward_table.loc[missing, "forward_source"] = np.where(forward_table.loc[missing,"asset_median_q"].notna(), "asset_q_fallback", "q_zero_assumption")
+ 
+     return forward_table
+ 
+@@ -2429,6 +2504,9 @@
+         )
+     )
+ 
++    pilot = pilot.loc[pilot["option_type_norm"].isin(["CALL","PUT"])].copy()
++    if pilot.empty:
++        raise ValueError("Sem tipo Call/Put reconhecido")
+     pilot["iv_b3"] = (
+         pd.to_numeric(
+             pilot[
+@@ -2619,9 +2697,8 @@
+         ].le(50.0)
+     )
+ 
+-    use_market_iv = (
+-        use_mid_iv | use_last_iv
+-    )
++    # IV de mercado válida sem IV de referência: aceita somente em mid europeu.
++    use_market_iv = (use_mid_iv | use_last_iv | (pilot["iv_market"].between(0.05,3.0) & ~pilot["iv_b3"].between(0.05,3.0) & pilot["option_price_source"].eq("mid_bid_ask")))
+ 
+     pilot.loc[
+         use_market_iv,
+@@ -2676,6 +2753,7 @@
+         for row in pilot.itertuples()
+     ]
+ 
++    pilot = pilot.loc[np.isfinite(pilot["gamma"]) & pilot["gamma"].ge(0)].copy()
+     pilot["gamma_model"] = np.where(
+         pilot["option_style"].eq(
+             "EURO"
+@@ -2727,8 +2805,17 @@
+     )
+ 
+ 
++def source_hash(path):
++    import hashlib
++    h = hashlib.sha256()
++    with Path(path).open("rb") as f:
++        for chunk in iter(lambda: f.read(1024*1024), b""):
++            h.update(chunk)
++    return h.hexdigest()
++
+ def run_full_pipeline(force=False):
+     """B3 → arquivos → opções → IV/Gamma/GEX. Nenhum ZIP manual."""
++    global TAXA_LIVRE_RISCO_ANUAL, ATIVOS_PILOTO
+     print("\n" + "=" * 100)
+     print("GEX RADAR BRASIL — ATUALIZAÇÃO INTEGRADA")
+     print("=" * 100)
+@@ -2755,6 +2842,9 @@
+                 requested_date
+                 - timedelta(days=offset)
+             )
++            from validation_core import completed_session
++            if not calendar().is_session(pd.Timestamp(candidate)) or pd.Timestamp(candidate) > completed_session():
++                continue
+             yymmdd = candidate.strftime(
+                 "%y%m%d"
+             )
+@@ -2939,6 +3029,8 @@
+         reference_txt,
+         relevant_symbols=relevant_reference_symbols,
+     )
++    if reference.empty or not reference["published_volatility"].gt(0).any():
++        raise ValueError("PE sem volatilidades de referência reconhecidas")
+     del relevant_reference_symbols
+     gc.collect()
+     print(
+@@ -2953,6 +3045,7 @@
+         selected_date,
+     )
+     market_base_count = int(len(market_base))
++    discovered_assets = sorted(options["underlying_ticker"].dropna().unique())
+ 
+     # Estes objetos não participam mais da matemática depois do merge. Liberá-los
+     # antes de IV/Gamma reduz o pico acumulado do worker.
+@@ -2969,6 +3062,15 @@
+             "Nenhuma série passou pelos filtros do GEX."
+         )
+ 
++    from validation_core import session_lag, BASE_MAX_SESSIONS
++    if session_lag(selected_date) > BASE_MAX_SESSIONS:
++        raise ValueError("Base B3 defasada além da tolerância")
++    rate_info = selic_for_date(selected_date)
++    TAXA_LIVRE_RISCO_ANUAL = rate_info["continuous_rate"]
++    coverage_info = market_base.attrs.get("oi_before_filters", {})
++    oi_diagnostic = market_base.attrs.get("oi_diagnostic", {})
++    universe_audit = market_base.attrs.get("universe_audit", {})
++    ATIVOS_PILOTO = sorted(market_base["underlying_ticker"].unique())
+     print("\nExecutando motor de IV/Gamma/GEX...")
+     result, forward_table = (
+         compute_iv_gamma_gex(
+@@ -3001,13 +3103,19 @@
+     metadata = {
+         "reference_date": selected_date.isoformat(),
+         "requested_date": requested_date.isoformat(),
+-        "assets": ATIVOS_PILOTO,
++        "assets": sorted(result["underlying_ticker"].unique()),
++        "discovered_assets": discovered_assets,
+         "max_days_to_expiry": MAX_DIAS_ATE_VENCIMENTO,
+         "moneyness_range": [
+             MONEYNESS_MINIMO,
+             MONEYNESS_MAXIMO,
+         ],
+         "risk_free_rate_assumption": TAXA_LIVRE_RISCO_ANUAL,
++        "risk_free_rate_source": rate_info,
++        "oi_before_filters": coverage_info,
++        "oi_diagnostic": oi_diagnostic,
++        "universe_audit": universe_audit,
++        "source_sha256": {k: source_hash(v) for k,v in selected_paths.items()},
+         "instrument_file": instrument_xml.name,
+         "price_file": price_xml.name,
+         "reference_file": (
+@@ -3033,7 +3141,8 @@
+         ),
+         "open_interest_treatment": (
+             "Open interest do PriceReport usado diretamente. "
+-            "AllcnRndLot é lote de alocação e não é multiplicado no GEX."
++            "AllcnRndLot é lote de alocação e não é multiplicado no GEX. "
++            "GEX é proxy na unidade nativa do OI, sem multiplicador financeiro homologado."
+         ),
+     }
+ 
+@@ -3765,78 +3874,23 @@
+         points,
+     )
+ 
+-    strikes = (
+-        required["strike"]
+-        .to_numpy(dtype=float)[:, None]
+-    )
+-
+-    times = (
+-        required["time_years"]
+-        .to_numpy(dtype=float)[:, None]
+-    )
+-
+-    vols = (
+-        required["iv_used"]
+-        .to_numpy(dtype=float)[:, None]
+-    )
+-
+-    qs = (
+-        required["q"]
+-        .to_numpy(dtype=float)[:, None]
+-    )
+-
+-    open_interest = (
+-        required["open_interest"]
+-        .to_numpy(dtype=float)[:, None]
+-    )
+-
+-    signs = np.where(
+-        required[
+-            "option_type_norm"
+-        ].eq("CALL"),
+-        1.0,
+-        -1.0,
+-    )[:, None]
+-
+-    spot_matrix = scenarios[
+-        None,
+-        :
+-    ]
+-
+-    d1 = (
+-        np.log(
+-            spot_matrix / strikes
+-        )
+-        + (
+-            RISK_FREE_RATE
+-            - qs
+-            + 0.5 * vols**2
+-        )
+-        * times
+-    ) / (
+-        vols * np.sqrt(times)
+-    )
+-
+-    gamma = (
+-        np.exp(-qs * times)
+-        * np.exp(-0.5 * d1**2)
+-        / np.sqrt(2.0 * np.pi)
+-        / (
+-            spot_matrix
+-            * vols
+-            * np.sqrt(times)
+-        )
+-    )
+-
+-    net_gex = (
+-        gamma
+-        * open_interest
+-        * spot_matrix**2
+-        * 0.01
+-        * signs
+-    ).sum(axis=0)
++    net_gex = np.zeros(len(scenarios), dtype=float)
++    for begin in range(0, len(required), 2048):
++        chunk = required.iloc[begin:begin+2048]
++        strikes = chunk["strike"].to_numpy(dtype=float)[:, None]
++        times = chunk["time_years"].to_numpy(dtype=float)[:, None]
++        vols = chunk["iv_used"].to_numpy(dtype=float)[:, None]
++        qs = chunk["q"].to_numpy(dtype=float)[:, None]
++        oi = chunk["open_interest"].to_numpy(dtype=float)[:, None]
++        signs = np.where(chunk["option_type_norm"].eq("CALL"), 1., -1.)[:, None]
++        sp = scenarios[None, :]
++        d1 = (np.log(sp/strikes) + (RISK_FREE_RATE-qs+0.5*vols**2)*times)/(vols*np.sqrt(times))
++        gamma = np.exp(-qs*times-0.5*d1**2)/(np.sqrt(2*np.pi)*sp*vols*np.sqrt(times))
++        net_gex += (gamma*oi*sp**2*0.01*signs).sum(axis=0)
+ 
+     roots = []
++    if not np.isfinite(net_gex).all() or np.all(net_gex == 0):
++        return np.nan, pd.DataFrame({"spot_scenario": scenarios, "net_gex_proxy_1pct": net_gex})
+ 
+     for index in range(
+         len(scenarios) - 1
+@@ -4547,7 +4601,7 @@
+         "call_walls": call_walls,
+         "put_walls": put_walls,
+         "gamma_flip": gamma_flip,
+-        "quality": quality,
++        "quality": {**quality, "q_zero_oi_share_pct": float(chain.loc[chain["forward_source"].eq("q_zero_assumption"),"open_interest"].sum()/chain["open_interest"].sum()*100) if "forward_source" in chain and chain["open_interest"].sum()>0 else None},
+         "by_strike": by_strike,
+         "flip_curve": flip_curve,
+         **decision,
+@@ -4586,10 +4640,12 @@
+             exact_expiry,
+         )
+ 
+-        metrics_cache[key] = (
+-            chain,
+-            calculate_metrics(chain),
+-        )
++        m = calculate_metrics(chain)
++        if m is not None and exact_expiry is None:
++            denominator = metadata.get("oi_before_filters", {}).get(f"{asset}|{horizon_label}")
++            coverage = m["open_interest"] / denominator if denominator and denominator > 0 else None
++            m["quality"].update({"oi_before_filters": denominator, "oi_retained_pct": 100*coverage if coverage is not None else None, "eligible": coverage is not None and MIN_OI_COVERAGE <= coverage <= 1.000001})
++        metrics_cache[key] = (chain, m)
+ 
+     return metrics_cache[key]
+ 
+@@ -5990,6 +6046,8 @@
+     Usa somente o ciclo padrão do Matplotlib.
+     Assim não dependemos de uma paleta fixa do código.
+     """
++    import matplotlib.pyplot as plt
++    import matplotlib.ticker as mticker
+     colors = (
+         plt.rcParams[
+             "axes.prop_cycle"
+@@ -6332,6 +6390,8 @@
+     asset,
+     metrics,
+ ):
++    import matplotlib.pyplot as plt
++    import matplotlib.ticker as mticker
+     by_strike = metrics[
+         "by_strike"
+     ].copy()
+@@ -6511,6 +6571,8 @@
+     asset,
+     metrics,
+ ):
++    import matplotlib.pyplot as plt
++    import matplotlib.ticker as mticker
+     by_strike = metrics[
+         "by_strike"
+     ].copy()
+@@ -6658,6 +6720,8 @@
+     asset,
+     chain,
+ ):
++    import matplotlib.pyplot as plt
++    import matplotlib.ticker as mticker
+     if chain.empty:
+         return None
+ 
+@@ -6771,6 +6835,8 @@
+ 
+     Não usa JavaScript e não cria um Output novo no notebook.
+     """
++    import matplotlib.pyplot as plt
++    import matplotlib.ticker as mticker
+     if figure is None:
+         return None
+ 
+@@ -7160,8 +7226,8 @@
+     REFERENCE_DATE = pd.Timestamp(metadata.get("reference_date", current_brazil_date()))
+     RISK_FREE_RATE = float(metadata.get("risk_free_rate_assumption", TAXA_LIVRE_RISCO_ANUAL))
+     MAX_BASE_DAYS = int(metadata.get("max_days_to_expiry", MAX_DIAS_ATE_VENCIMENTO))
+-    ASSETS = ATIVOS_B3.copy()
+-    DISPLAY_ASSETS = ATIVOS_EXIBICAO.copy()
++    ASSETS = list(meta.get("assets", ATIVOS_B3))
++    DISPLAY_ASSETS = ASSETS + ["BTC-USD"]
+     historical_prices = history.copy() if isinstance(history, pd.DataFrame) else pd.DataFrame()
+     invalidate_metrics_cache()
+ 
+--- V3/market_data.py
++++ V4/market_data.py
+@@ -0,0 +1,35 @@
++"""Source BCB SGS 1178: realized annualized Selic, flat BSM proxy, not DI curve."""
++import math
++import pandas as pd
++import requests
++from validation_core import calendar
++
++URL = 'https://api.bcb.gov.br/dados/serie/bcdata.sgs.1178/dados'
++
++def selic_for_date(reference, session=None):
++    d = pd.Timestamp(reference).normalize()
++    start = d - pd.Timedelta(days=15)
++    get = requests.get if session is None else session.get
++    r = get(URL, params={'formato':'json','dataInicial':start.strftime('%d/%m/%Y'),'dataFinal':d.strftime('%d/%m/%Y')}, timeout=(10,30))
++    r.raise_for_status()
++    records = r.json()
++    if not isinstance(records,list):
++        raise ValueError('Resposta SGS inválida')
++    observations = []
++    for row in records:
++        day = pd.to_datetime(row['data'], format='%d/%m/%Y')
++        value = float(row['valor'])
++        if start <= day <= d and math.isfinite(value) and -100 < value < 100:
++            observations.append((day,value))
++    if not observations:
++        raise ValueError('SGS sem observação válida')
++    by_day = {}
++    for day, val in observations:
++        if day in by_day and by_day[day] != val:
++            raise ValueError("SGS retornou valores conflitantes na mesma data")
++        by_day[day] = val
++    day = max(by_day)
++    annual = by_day[day]
++    if not calendar().is_session(day) or not calendar().is_session(d) or len(calendar().sessions_in_range(day,d))-1 > 2:
++        raise ValueError('Selic fora da tolerância de dois pregões')
++    return {'source':'BCB SGS 1178','url':URL,'date':day.date().isoformat(),'annual_pct':annual,'continuous_rate':math.log1p(annual/100),'method':'Selic realizada plana; não é curva DI'}
+--- V3/panel_worker.py
++++ V4/panel_worker.py
+@@ -6,7 +6,10 @@
+ import hashlib
+ import os
+ import pickle
+-import resource
++try:
++    import resource
++except ImportError:
++    resource = None
+ import sys
+ import time
+ from pathlib import Path
+@@ -14,14 +17,15 @@
+ import numpy as np
+ import pandas as pd
+ 
+-CACHE_SCHEMA = 4
+-PROJECT_VERSION = "GARCH × GEX — CONFLUÊNCIA V3 — CLOUD ROBUSTA — PREÇO ATUAL"
++from cache_manager import CACHE_SCHEMA, PROJECT_VERSION, hashes, save_cache, read_cache, worker_lock
++from validation_core import quote_valid, session_lag, BASE_MAX_SESSIONS
++from universe_core import configure_universe
+ TIMEZONE_LOCAL = "America/Sao_Paulo"
+ 
+ 
+ def mem_max_mb() -> float:
+     try:
+-        return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / 1024.0
++        return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / (1024.0**2 if sys.platform == "darwin" else 1024.0)
+     except Exception:
+         return float("nan")
+ 
+@@ -35,7 +39,11 @@
+                     return float(line.split()[1]) / 1024.0
+     except Exception:
+         pass
+-    return float("nan")
++    try:
++        import psutil
++        return psutil.Process().memory_info().rss / 1024**2
++    except Exception:
++        return float("nan")
+ 
+ 
+ def mem_text() -> str:
+@@ -47,7 +55,7 @@
+ 
+ 
+ def log(msg: str) -> None:
+-    print(f"[V3 WORKER] {msg}", flush=True)
++    print(f"[V4 WORKER] {msg}", flush=True)
+ 
+ 
+ def sha256_file(path: Path) -> str:
+@@ -59,15 +67,7 @@
+ 
+ 
+ def core_hashes(module_dir: Path) -> dict[str, str]:
+-    return {
+-        nome: sha256_file(module_dir / nome)
+-        for nome in (
+-            "gex_core.py",
+-            "garch_core.py",
+-            "confluence_core.py",
+-            "panel_worker.py",
+-        )
+-    }
++    return hashes(module_dir)
+ 
+ 
+ def instalar_runtime_gex_sem_copia(gex, prepared: pd.DataFrame, metadata: dict) -> None:
+@@ -97,23 +97,7 @@
+ 
+ 
+ def salvar_pickle_atomico(payload: dict, destino: Path) -> None:
+-    destino.parent.mkdir(parents=True, exist_ok=True)
+-    temp = destino.with_name(destino.name + ".part")
+-    temp.unlink(missing_ok=True)
+-
+-    with temp.open("wb") as f:
+-        pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+-        f.flush()
+-        os.fsync(f.fileno())
+-
+-    with temp.open("rb") as f:
+-        check = pickle.load(f)
+-
+-    if not isinstance(check, dict) or check.get("cache_schema") != CACHE_SCHEMA:
+-        temp.unlink(missing_ok=True)
+-        raise RuntimeError("Cache temporário inválido; cache anterior foi preservado.")
+-
+-    temp.replace(destino)
++    save_cache(payload, destino)
+ 
+ 
+ def _normalizar_momento_mercado(valor):
+@@ -158,7 +142,8 @@
+             return pd.Series(dtype=float)
+         serie = serie.iloc[:, 0]
+ 
+-    return pd.to_numeric(serie, errors="coerce").dropna()
++    serie = pd.to_numeric(serie, errors="coerce").dropna().sort_index()
++    return serie[~serie.index.duplicated(keep=False)]
+ 
+ 
+ def buscar_precos_atuais(ativos: list[str], garch) -> dict[str, dict]:
+@@ -211,6 +196,7 @@
+                 prepost=False,
+                 progress=False,
+                 threads=False,
++                timeout=15,
+             )
+         except Exception as exc:
+             log(
+@@ -226,7 +212,7 @@
+                 continue
+ 
+             preco = float(serie.iloc[-1])
+-            if not np.isfinite(preco) or preco <= 0:
++            if not quote_valid(preco, serie.index[-1]):
+                 continue
+ 
+             resultados[ativo] = {
+@@ -252,16 +238,18 @@
+                     auto_adjust=False,
+                     actions=False,
+                     prepost=False,
++                    timeout=15,
+                 )
+                 if frame is None or frame.empty or "Close" not in frame.columns:
+                     continue
+ 
+-                serie = pd.to_numeric(frame["Close"], errors="coerce").dropna()
++                serie = pd.to_numeric(frame["Close"], errors="coerce").dropna().sort_index()
++                serie = serie[~serie.index.duplicated(keep=False)]
+                 if serie.empty:
+                     continue
+ 
+                 preco = float(serie.iloc[-1])
+-                if not np.isfinite(preco) or preco <= 0:
++                if not quote_valid(preco, serie.index[-1]):
+                     continue
+ 
+                 resultados[ativo] = {
+@@ -307,7 +295,7 @@
+         log(f"BTC-USD falhou: {type(exc).__name__}: {exc}")
+         return None
+ 
+-    if not gd.get("ok"):
++    if not gd.get("ok") or not gd.get("bandas", {}).get("ANUAL"):
+         return None
+ 
+     anual = core.resultado_anual_garch(
+@@ -320,18 +308,58 @@
+         "anual": anual,
+         "intervalo": gd.get("intervalo"),
+         "momento": gd.get("momento"),
++        "bandas": gd.get("bandas", {}),
+     }
++
++
++def refresh_quotes(output):
++    import garch_core as garch
++    import confluence_core as core
++    payload = read_cache(output)
++    if payload.get('core_hashes') != core_hashes(Path(__file__).resolve().parent):
++        raise ValueError('Cache de outra versão: atualização estrutural necessária')
++    if session_lag(payload['gex_reference_date']) > BASE_MAX_SESSIONS:
++        raise ValueError('Base estrutural defasada; atualizar painel completo')
++    from validation_core import completed_session
++    if pd.Timestamp(payload.get('history_completed_session', '1900-01-01')) < completed_session():
++        raise ValueError('Novo fechamento diário: revalidar histórico e eventos societários com atualização completa')
++    if pd.Timestamp(payload['garch_data_reference']).to_period('M') != garch.agora_local().to_period('M'):
++        raise ValueError('Novo período GARCH; atualizar painel completo')
++    quotes = buscar_precos_atuais(list(payload['resultados']), garch)
++    for asset, result in payload['resultados'].items():
++        core.atualizar_preco_resultado(result, quotes.get(asset, {}))
++    payload['quotes_generated_at'] = pd.Timestamp.now(tz=TIMEZONE_LOCAL).isoformat()
++    save_cache(payload, output, quotes_only=True)
++    log('Cotações atualizadas sem recalcular bandas ou Walls.')
++    return 0
++
++
++def prune_raw_cache(gex):
++    import shutil
++    cutoff = pd.Timestamp.now(tz=TIMEZONE_LOCAL).tz_localize(None).normalize() - pd.Timedelta(days=15)
++    for root in (gex.RAW_CACHE_DIR,gex.WORK_DIR):
++        for child in root.iterdir():
++            if child.is_dir() and not child.is_symlink():
++                try:
++                    d = pd.Timestamp(child.name)
++                except Exception:
++                    continue
++                if d < cutoff:
++                    shutil.rmtree(child)
+ 
+ 
+ def main() -> int:
+     parser = argparse.ArgumentParser()
+     parser.add_argument("--output", required=True)
+     parser.add_argument("--force-gex", action="store_true")
++    parser.add_argument("--quotes-only", action="store_true")
+     args = parser.parse_args()
+ 
+     module_dir = Path(__file__).resolve().parent
+     output = Path(args.output).resolve()
+     started = time.time()
++    if args.quotes_only:
++        return refresh_quotes(output)
+ 
+     log(
+         f"Início | force_gex={args.force_gex} | "
+@@ -382,14 +410,12 @@
+     import garch_core as garch
+     import confluence_core as core
+ 
++    from validation_core import completed_session
++    history_completed_session = completed_session()
+     data_ref = garch.agora_local().normalize()
+     gex_reference_date = pd.Timestamp(metadata["reference_date"])
+ 
+-    ativos_comuns = [
+-        codigo
+-        for codigo in garch.ATIVOS.keys()
+-        if codigo != "BTC-USD" and codigo in set(gex.ASSETS)
+-    ]
++    ativos_comuns = configure_universe(gex, garch, metadata)
+ 
+     log(
+         f"Calculando GARCH de {len(ativos_comuns)} ativos | "
+@@ -420,6 +446,9 @@
+             continue
+ 
+         garch_resultados[ativo] = gd
++        partial = {k:v for k,v in gd.get("erros",{}).items() if v}
++        if partial:
++            erros[ativo] = str(partial)
+         gc.collect()
+ 
+         log(
+@@ -498,6 +527,8 @@
+     btc = calcular_btc_anual(core, garch, data_ref)
+     gc.collect()
+ 
++    if completed_session() != history_completed_session or garch.agora_local().normalize() != data_ref:
++        raise RuntimeError("Sessão diária mudou durante o processamento; repetir atualização")
+     generated_at = pd.Timestamp.now(tz=TIMEZONE_LOCAL).isoformat()
+ 
+     payload = {
+@@ -506,10 +537,14 @@
+         "generated_at": generated_at,
+         "gex_reference_date": gex_reference_date,
+         "garch_data_reference": data_ref,
++        "history_completed_session": history_completed_session,
+         "resultados": resultados,
+         "btc": btc,
+         "erros": erros,
+         "core_hashes": core_hashes(module_dir),
++        "gex_metadata": metadata,
++        "universe": {"discovered": metadata.get("discovered_assets", []), "with_valid_gex_series": ativos_comuns, "garch_valid": list(resultados), "excluded": sorted(set(metadata.get("discovered_assets", []))-set(resultados))},
++        "quotes_generated_at": generated_at,
+         "worker_info": {
+             "python": sys.version,
+             "elapsed_seconds": time.time() - started,
+@@ -527,6 +562,15 @@
+     }
+ 
+     salvar_pickle_atomico(payload, output)
++    from backtest_core import archive_snapshot
++    try:
++        archive_snapshot(payload, output.parent / "snapshots")
++    except Exception as exc:
++        log(f"Histórico de validação não gravado: {type(exc).__name__}: {exc}")
++    try:
++        prune_raw_cache(gex)
++    except OSError as exc:
++        log(f"Retenção não concluída: {exc}")
+ 
+     log(
+         f"Cache final salvo: {output.name} | "
+@@ -540,7 +584,8 @@
+ 
+ if __name__ == "__main__":
+     try:
+-        raise SystemExit(main())
++        with worker_lock():
++            raise SystemExit(main())
+     except SystemExit:
+         raise
+     except Exception as exc:
+--- V3/universe_core.py
++++ V4/universe_core.py
+@@ -0,0 +1,9 @@
++"""Discover assets from the instrument/option relationship, never manufacture market rows."""
++def configure_universe(gex,garch,metadata):
++    assets=sorted(set(metadata.get('assets',[])))
++    for code in assets:
++        info=gex.ASSET_INFO.get(code,{})
++        garch.ATIVOS.setdefault(code,{'nome':info.get('empresa',code),'setor':info.get('setor','Não informado'),'mercado':'B3','moeda':'BRL'})
++    gex.ASSETS=assets
++    gex.DISPLAY_ASSETS=assets+['BTC-USD']
++    return assets
+--- V3/validate_live.py
++++ V4/validate_live.py
+@@ -0,0 +1,39 @@
++"""Actual online acceptance check. Exits nonzero if data/dependencies unavailable.
++No test fixtures or alternative invented observations are used here.
++"""
++from pathlib import Path
++import sys
++import subprocess
++import argparse
++import importlib.metadata
++import json
++import pandas as pd
++from cache_manager import read_cache, hashes, valid_blocks
++from validation_core import completed_session
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--output',default='.panel_cache/painel_v4.pkl')
++    parser.add_argument('--timeout',type=int,default=3600)
++    args=parser.parse_args()
++    root=Path(__file__).resolve().parent
++    output=Path(args.output).resolve()
++    for pkg in ('arch','yfinance','streamlit','exchange-calendars','filelock','pandas','numpy','scipy','requests','lxml'):
++        try: print(pkg, importlib.metadata.version(pkg),flush=True)
++        except importlib.metadata.PackageNotFoundError:
++            print(f'Dependência ausente: {pkg}',file=sys.stderr); return 2
++    print('Última sessão concluída:',completed_session(),flush=True)
++    started=pd.Timestamp.now(tz='UTC')
++    try:
++        subprocess.run([sys.executable,str(root/'panel_worker.py'),'--output',str(output),'--force-gex'],cwd=root,timeout=args.timeout,check=True)
++        payload=read_cache(output)
++        if pd.Timestamp(payload['generated_at']).tz_convert('UTC') < started:
++            raise ValueError('Cache é anterior à execução')
++        if payload['core_hashes']!=hashes(root): raise ValueError('Hashes incompatíveis')
++    except Exception as exc:
++        print(f'HOMOLOGAÇÃO FALHOU: {type(exc).__name__}: {exc}',file=sys.stderr);return 1
++    print(json.dumps({'status':'pipeline_real_executado','reference':str(payload['gex_reference_date']),'generated_at':str(payload['generated_at']),'valid_blocks':len(valid_blocks(payload)),'assets':len(payload['resultados']),'universe':payload.get('universe'),'errors':payload.get('erros'),'source_sha256':payload.get('gex_metadata',{}).get('source_sha256'),'rate':payload.get('gex_metadata',{}).get('risk_free_rate_source'),'limitations':'Não comprova multiplicador financeiro, capacidade preditiva nem deploy Cloud.'},ensure_ascii=False,indent=2,default=str))
++    return 0
++
++if __name__=='__main__':raise SystemExit(main())
+--- V3/validation_core.py
++++ V4/validation_core.py
+@@ -0,0 +1,94 @@
++"""Validity policies. Thresholds are operational choices, not market observations."""
++from functools import lru_cache
++import math
++import pandas as pd
++import numpy as np
++import exchange_calendars as xcals
++
++TZ = 'America/Sao_Paulo'
++QUOTE_MAX_MINUTES = 30  # includes potential vendor latency
++BASE_MAX_SESSIONS = 2  # after latest completed session
++MIN_OI_COVERAGE = 0.50  # conservative eligibility policy, not calibrated
++MAX_REL_SPREAD = 0.50
++
++@lru_cache(maxsize=1)
++def calendar():
++    return xcals.get_calendar('BVMF')
++
++def local_timestamp(value):
++    t = pd.Timestamp(value)
++    if pd.isna(t):
++        raise ValueError('timestamp ausente')
++    return t.tz_localize(TZ) if t.tzinfo is None else t.tz_convert(TZ)
++
++def completed_session(now=None):
++    now = local_timestamp(now if now is not None else pd.Timestamp.now(tz=TZ))
++    d = now.tz_localize(None).normalize()
++    c = calendar()
++    s = c.date_to_session(d, direction='previous')
++    if c.session_close(s) > now:
++        s = c.previous_session(s)
++    return pd.Timestamp(s).tz_localize(None).normalize()
++
++def session_lag(date, now=None):
++    d = pd.Timestamp(date).tz_localize(None).normalize()
++    last = completed_session(now)
++    if d > last or not calendar().is_session(d):
++        raise ValueError('data não corresponde a sessão concluída')
++    return len(calendar().sessions_in_range(d, last)) - 1
++
++def quote_valid(price, timestamp, now=None):
++    try:
++        p = float(price)
++        t = local_timestamp(timestamp)
++        n = local_timestamp(now if now is not None else pd.Timestamp.now(tz=TZ))
++        if not math.isfinite(p) or p <= 0 or t > n:
++            return False
++        d = n.tz_localize(None).normalize()
++        c = calendar()
++        if c.is_session(d) and c.session_open(d) <= n < c.session_close(d):
++            return t.tz_localize(None).normalize() == d and (n-t).total_seconds() <= QUOTE_MAX_MINUTES*60 and t >= c.session_open(d)
++        s = completed_session(n)
++        close = c.session_close(s)
++        return t.tz_localize(None).normalize() == s and 0 <= (close-t).total_seconds() <= QUOTE_MAX_MINUTES*60
++    except (ValueError, TypeError, OverflowError, KeyError):
++        return False
++
++def validate_fit(fit):
++    if getattr(fit, 'convergence_flag', None) != 0:
++        raise ValueError('GARCH não convergiu')
++    p = fit.params
++    vals = np.asarray(p, dtype=float)
++    if not np.isfinite(vals).all():
++        raise ValueError('parâmetros GARCH não finitos')
++    names = ['omega','alpha[1]','alpha[2]','beta[1]','beta[2]']
++    v = [float(p[k]) for k in names]
++    if v[0] <= 0 or min(v[1:]) < 0 or sum(v[1:]) >= 1:
++        raise ValueError('GARCH sem variância positiva estacionária')
++
++def validate_history(df, *, crypto=False, now=None):
++    now = local_timestamp(now if now is not None else pd.Timestamp.now(tz=TZ))
++    if df.empty or df.index.has_duplicates or df.index.normalize().has_duplicates or df.index.hasnans:
++        raise ValueError('histórico vazio ou datas duplicadas/inválidas')
++    if not df.index.is_monotonic_increasing:
++        raise ValueError('histórico fora de ordem')
++    cols = ['Open','High','Low','Close'] + (['Adj Close'] if 'Adj Close' in df else [])
++    vals = df[cols].to_numpy(dtype=float)
++    if not np.isfinite(vals).all() or (vals <= 0).any():
++        raise ValueError('OHLC/Adj Close inválido')
++    if ((df.High < df[['Open','Close','Low']].max(axis=1)) | (df.Low > df[['Open','Close','High']].min(axis=1))).any():
++        raise ValueError('OHLC inconsistente')
++    if crypto:
++        last = now.tz_convert('UTC').tz_localize(None).normalize() - pd.Timedelta(days=1)
++        expected = pd.date_range(df.index[0].normalize(), last, freq='D')
++    else:
++        last = completed_session(now)
++        expected = calendar().sessions_in_range(df.index[0].normalize(), last)
++    if len(expected) == 0 or df.index[-1].normalize() < last:
++        raise ValueError('histórico diário defasado')
++    missing = expected.difference(df.index.normalize())
++    if len(missing):
++        raise ValueError(f'histórico com {len(missing)} sessão(ões)/dia(s) ausente(s)')
++    if len(df.index.normalize().difference(expected)):
++        raise ValueError('histórico contém sessão não concluída ou inválida')
++    return df
+--- V3/README.md
++++ V4/README.md
+@@ -1,40 +1,55 @@
+-GARCH × GEX — CONFLUÊNCIA V3 — CLOUD ROBUSTA FINAL
+-Terceiro painel independente. Não substitui nem altera o GARCH Radar ou o GEX Radar Brasil.
+-Regras preservadas
+-GARCH Mensal × GEX 30D
+-GARCH Semestral × GEX 90D
+-GARCH Semestral × GEX 180D
+-GARCH Anual sozinho
+-GEX 60D fora do cruzamento
+-Principal = W1
+-Secundária = W2/W3
+-sem score composto
+-sem classificação Forte/Moderada/Fraca
+-sem sinal de compra/venda
+-Mudança arquitetural para o Streamlit Cloud
+-O `app.py` abre imediatamente e não dispara o pipeline pesado da B3 no startup.
+-Na primeira execução:
+-abra o app;
+-clique em `Preparar painel agora`;
+-`panel_worker.py` executa B3/GEX/GARCH em processo separado;
+-o cache final só é substituído se tudo terminar com sucesso.
+-Nas próximas execuções, o botão `Atualizar` repete o processo e preserva o último cache válido em caso de falha.
+-O painel conjunto não carrega o COTAHIST do GEX porque esse histórico não participa dos
+-cálculos de IV/Gamma/GEX/Walls/confluência utilizados neste painel.
+-Arquivos
+-`app.py`
+-`panel_worker.py`
+-`confluence_core.py`
+-`garch_core.py`
+-`gex_core.py`
+-`requirements.txt`
+-`.streamlit/config.toml`
+-`.gitignore`
+-Streamlit Community Cloud
+-Main file: `app.py`
+-No deploy, selecione Python 3.12 em Advanced settings.
+-Execução local
++# GARCH × GEX — Confluência V4
++
++**Entrega de código revisado; homologação online pendente.** O aplicativo não contém cotações nem resultados históricos fabricados. Não há cache inicial. Os testes em `tests/` utilizam apenas entradas matemáticas e fixtures artificiais explicitamente isoladas; não alimentam o painel. Não confundir aprovação de testes com aprovação da fonte real.
++
++## Uso (Python 3.11 ou 3.12 recomendado; execução integral ainda não homologada)
++
+ ```bash
+-pip install -r requirements.txt
++python -m pip install -r requirements.txt
+ streamlit run app.py
+ ```
++
++Abra o painel e clique **Preparar painel agora**. Depois, **Atualizar painel** para renovar B3, GARCH, GEX e eventos; **Atualizar somente cotações** para renovar a distância/posição sem recalcular bandas e Walls na mesma referência estrutural. Após novo fechamento diário, mudança de período ou base vencida, exige atualização integral. A validade da leitura é reavaliada por minuto quando a sessão Streamlit está ativa. Não é feed em tempo real. Sem dados válidos, o painel apresenta N/D/erros e não inventa resultados. A primeira execução precisa de internet e disco/RAM suficientes.
++
++### Streamlit Community Cloud
++
++Faça upload dos arquivos do projeto (não do ZIP interno); main file `app.py`; Python 3.12. O processamento usa subprocesso e lock; a sessão aguarda o cálculo e não há benchmark real do Cloud. Cache e snapshots em disco são locais e podem desaparecer com reinicializações. Para histórico durável, copie `.panel_cache/snapshots/` para armazenamento persistente. Não publique pickle recebido de terceiros: cache local confiável apenas.
++
++### Google Colab / Windows
++
++No Colab, descompacte o ZIP, entre no diretório e instale `requirements.txt`. Para validar sem interface, execute:
++
++```bash
++python validate_live.py --output .panel_cache/painel_v4.pkl
++```
++
++O mesmo comando funciona em terminal Windows com Python instalado (portabilidade não homologada neste ambiente). Para o painel local use `streamlit run app.py`. Não precisa carregar COTAHIST para a confluência.
++
++### Testes e auditoria
++
++```bash
++python -m pip install -r requirements-dev.txt
++python -m pytest -q tests
++python validate_live.py --output .panel_cache/painel_v4.pkl
++```
++
++O último comando executa um pipeline real com novas fontes e falha com código não zero se não conseguir calcular; não gera série simulada. O resultado real ainda precisa ser revisado, inclusive o layout B3 e o multiplicador por série. `docs/AUDITORIA_V4.md` detalha decisões, limites e critérios de homologação. `docs/inventario_funcoes.csv` enumera funções, intervalos e hashes AST, e `docs/V3_para_V4.diff` registra cada alteração. `AUDITORIA_V4.json` contém hashes de arquivos e o estado efetivo dos testes.
++
++## Metodologia preservada
++
++- GARCH(2,2), retornos logarítmicos ajustados, períodos civis mensal/semestral/anual, ±1,5σ e ±2σ; bandas ancoradas antes do início do período. Ajuste exige convergência e variância estacionária/finita. BTC-USD apenas anual, em USD.
++- GEX faixas DTE 1–30, 31–60, 61–90, 91–180; 60D não entra na confluência. Call W1/W2/W3 somente bandas superiores; Put W1/W2/W3 somente inferiores. Principal W1; secundária W2/W3. Seleção das Walls e fórmula de confluência preservadas; sem score composto ou sinal de compra/venda.
++- Spot GEX, preço GARCH e cotação independente não são intercambiáveis. Confluência = |Wall − Banda|/Spot GEX × 100. Distância de mercado = distância do preço independente à zona, normalizada pelo próprio preço.
++- Selic realizada BCB SGS 1178, taxa efetiva anual convertida em contínua `log1p(taxa/100)`, hipótese de curva plana, não curva DI. Sem taxa observada válida, atualização falha. Carry por paridade/mediana; q=0 somente hipótese identificada quando faltam pares. BSM proxy para exercício antecipado; GEX Calls−Puts não representa posição de dealers.
++- Descoberta automática a partir das relações ativo/opção do cadastro B3 para tickers compatíveis com ativos à vista. Não inclui indiscriminadamente futuros, índices ou todos os derivativos. Moeda BRL, preço por unidade (PricFctr=1 no ativo e na opção), tipos/estilos reconhecidos, DTE/moneyness, OI positivo e dados válidos. OI retido mínimo de 50% do OI informado antes dos filtros por horizonte; não é limiar estatisticamente calibrado. Sem estimativa de OI ausente. A qualidade legada é dos sobreviventes, não a cobertura global.
++- Eventos: split/grupamento no período invalida banda até reconciliação; dividendos são contabilizados no diagnóstico e as bandas permanecem nominais. Eventos intradiários ou inconsistências da fonte exigem verificação. Histórico diário precisa ter pregões completos e Adj Close; BVMF do exchange-calendars é aproximação de calendário publicado, não consulta oficial em tempo real.
++
++## Backtest prospectivo
++
++A cada atualização estrutural bem-sucedida, a primeira observação válida de cada dia com preço fresco e zona ainda não atingida é gravada em `.panel_cache/snapshots/`. Não se reconstrói a cadeia passada com dados de hoje. Para avaliar janelas reais após acumular snapshots:
++
++```bash
++python backtest_core.py --snapshots .panel_cache/snapshots --sessions 10 --out backtest_results.csv
++```
++
++Gera resultados por observação e resumos por bloco/camada e rank/lado/banda/faixa de confluência, com comparação pareada de toque da zona, banda e Wall. Só usa janelas completas e posteriores à publicação, exclui eventos/cotações faltantes, não presume trajetória intradiária. As taxas são descritivas, não probabilidade preditiva comprovada. Sem amostras não calcula taxas. A largura da zona e diferenças de distância afetam comparações; ainda faltam controle de dependência, comparação ajustada por distância e validação fora da amostra.
+--- V3/requirements.txt
++++ V4/requirements.txt
+@@ -1,5 +1,4 @@
+-streamlit==1.61.0
+-starlette==0.49.3
++streamlit>=1.40,<2.0
+ pandas>=2.2,<3.0
+ numpy>=1.26,<3.0
+ yfinance>=0.2.66,<1.0
+@@ -10,3 +9,5 @@
+ scipy>=1.13,<2.0
+ requests>=2.31,<3.0
+ lxml>=5.2,<7.0
++filelock>=3.13,<4.0
++psutil>=5.9,<8.0
+--- V3/requirements-dev.txt
++++ V4/requirements-dev.txt
+@@ -0,0 +1,4 @@
++-r requirements.txt
++pytest>=8,<10
++matplotlib>=3.8,<4
++mplfinance>=0.12.10b0,<0.13
+--- V3/.gitignore
++++ V4/.gitignore
+@@ -4,3 +4,6 @@
+ .streamlit/secrets.toml
+ .gex_cache/
+ .panel_cache/
++
++.pytest_cache/
++backtest_results*.csv
+--- V3/tests/test_core.py
++++ V4/tests/test_core.py
+@@ -0,0 +1,235 @@
++"""Mathematical inputs and test-only fixtures. Not market data; never consumed by app."""
++from types import SimpleNamespace
++from pathlib import Path
++import math
++import io
++import zipfile
++import numpy as np
++import pandas as pd
++import pytest
++import gex_core as gex
++import garch_core as garch
++import confluence_core as core
++import validation_core as v
++import market_data
++import cache_manager as cm
++import panel_worker as worker
++import backtest_core as bt
++
++@pytest.mark.parametrize('side',['CALL','PUT'])
++def test_iv_recovery(side):
++    s,k,t,r,q,vol=100,105,.5,.10,.02,.30
++    price=gex.bsm_price(s,k,t,r,q,vol,side)
++    assert gex.solve_market_iv(price,s,k,t,r,q,side)==pytest.approx(vol,abs=1e-6)
++
++@pytest.mark.parametrize('side',['CALL','PUT'])
++def test_gamma_derivative(side):
++    s,k,t,r,q,vol=100,105,.5,.10,.02,.30
++    h=.01
++    f=lambda x:gex.bsm_price(x,k,t,r,q,vol,side)
++    assert gex.bsm_gamma(s,k,t,r,q,vol)==pytest.approx((f(s+h)-2*f(s)+f(s-h))/h**2,rel=1e-6)
++
++def test_unknown_option_type():
++    assert math.isnan(gex.bsm_price(100,100,.5,.1,.02,.3,'UNKNOWN'))
++    assert math.isnan(gex.solve_market_iv(10,100,100,.5,.1,.02,'UNKNOWN'))
++
++@pytest.mark.parametrize('h,expected',[('30 dias',[1,30]),('60 dias',[31,60]),('90 dias',[61,90]),('180 dias',[91,180])])
++def test_horizons(h,expected):
++    f=pd.DataFrame({'calendar_days':[0,1,30,31,60,61,90,91,180,181]})
++    assert gex.filter_horizon(f,h).calendar_days.tolist()==expected
++
++@pytest.mark.parametrize('price,dist,inside',[(10,0,True),(9,0,True),(8,12.5,False),(12,100/12,False),(np.nan,np.nan,False)])
++def test_zone(price,dist,inside):
++    z=core.metricas_zona_v3(price,9,11,10)
++    assert z['Preço atual dentro da zona']==inside
++    if math.isnan(dist): assert math.isnan(z['Dist Preço→Zona %'])
++    else: assert z['Dist Preço→Zona %']==pytest.approx(dist)
++    assert z['Largura zona %']==20
++
++
++def wall(rank,strike):
++    return {'rank':rank,'strike':strike,'gamma_1pct':1,'share_pct':20,'distance_pct':1}
++
++@pytest.mark.parametrize('ranks', [{1},{2,3}])
++def test_direction_and_ranks(ranks):
++    m={'spot':100,'call_walls':[wall(i,100+i) for i in range(1,4)],'put_walls':[wall(i,100-i) for i in range(1,4)],'quality':{'eligible':True}}
++    b={'menos_2':96,'menos_15':98,'mais_15':102,'mais_2':104}
++    _,c=core.comparar_bandas_regioes_v3('TEST',core.BLOCOS_CONFLUENCIA[0],b,m,100,100,'test only',pd.NaT,'TEST',ranks)
++    assert len(c)==4*len(ranks)
++    for i in c:
++        assert i['Rank Wall'] in ranks
++        assert i['Banda GARCH'].startswith('+' if i['Wall/Região GEX'].startswith('Call') else '-')
++        assert i['Diferença Wall↔Banda %']==pytest.approx(abs(i['Nível banda']-i['Nível Wall/Região']))
++    m['quality']['eligible']=False
++    assert core.comparar_bandas_regioes_v3('TEST',core.BLOCOS_CONFLUENCIA[0],b,m,100,100,'test only',pd.NaT,'TEST',ranks)==([],[])
++
++
++def test_refresh_preserves_structure():
++    m={'spot':100,'call_walls':[wall(1,102)],'put_walls':[],'quality':{'eligible':True}}
++    b={'mais_15':103,'mais_2':104}
++    regions, comps=core.comparar_bandas_regioes_v3('TEST',core.BLOCOS_CONFLUENCIA[0],b,m,100,100,'test',pd.NaT,'TEST',{1})
++    item=core.melhor_comparacao_v3(comps)
++    r={'Preço GARCH':100,'Spot GEX':100,'blocos':{'x':{'regioes_principal':regions,'comparacoes_principal':comps,'principal':item}}}
++    before=item['Diferença Wall↔Banda %']
++    core.atualizar_preco_resultado(r,{'preco':102.5,'fonte':'test','momento':pd.NaT})
++    assert r['blocos']['x']['principal']['Diferença Wall↔Banda %']==before
++    assert r['blocos']['x']['principal']['Dist Preço→Zona %']==0
++    assert r['Preço GARCH']==r['Spot GEX']==100
++    core.atualizar_preco_resultado(r,{})
++    assert math.isnan(r['blocos']['x']['principal']['Dist Preço→Zona %'])
++
++
++def test_garch_all_fail(monkeypatch):
++    monkeypatch.setattr(garch,'baixar_historico_diario',lambda _:None)
++    monkeypatch.setattr(garch,'baixar_preco_mais_recente',lambda *_:(10,'1d',pd.Timestamp('2026-12-17')))
++    def fail(*args): raise ValueError('test')
++    monkeypatch.setattr(garch,'calcular_bandas_periodo',fail)
++    assert not core.calcular_garch_ativo('PETR4',pd.Timestamp('2026-12-18'))['ok']
++    assert not core.calcular_garch_ativo('BTC-USD',pd.Timestamp('2026-12-18'))['ok']
++
++
++def test_garch_partial(monkeypatch):
++    monkeypatch.setattr(garch,'baixar_historico_diario',lambda _:None)
++    monkeypatch.setattr(garch,'baixar_preco_mais_recente',lambda *_:(10,'1d',pd.Timestamp('2026-12-17')))
++    def partial(asset,h,p,*args):
++        if p=='MENSAL': return {'convergencia':0}
++        raise ValueError('test')
++    monkeypatch.setattr(garch,'calcular_bandas_periodo',partial)
++    r=core.calcular_garch_ativo('PETR4',pd.Timestamp('2026-12-18'))
++    assert r['ok'] and r['bandas']['SEMESTRAL'] is None and r['erros']['SEMESTRAL']
++
++@pytest.mark.parametrize('flag,omega,alpha,beta,valid',[(0,.1,.1,.2,True),(1,.1,.1,.2,False),(0,-.1,.1,.2,False),(0,.1,.5,.2,False),(0,.1,np.nan,.2,False)])
++def test_convergence(flag,omega,alpha,beta,valid):
++    f=SimpleNamespace(convergence_flag=flag,params=pd.Series({'omega':omega,'alpha[1]':alpha,'alpha[2]':alpha,'beta[1]':beta,'beta[2]':beta}))
++    if valid: v.validate_fit(f)
++    else:
++        with pytest.raises(ValueError):v.validate_fit(f)
++
++@pytest.mark.parametrize('stamp,now,valid',[('2026-12-18 14:00','2026-12-18 14:10',True),('2026-12-18 13:00','2026-12-18 14:10',False),('2026-12-17 17:55','2026-12-18 14:10',False),('2026-12-18 17:55','2026-12-19 14:10',True),('2026-12-18 14:15','2026-12-18 14:10',False)])
++def test_quote_valid(stamp,now,valid):
++    assert v.quote_valid(10,stamp,now)==valid
++
++
++def test_history_gaps_duplicates():
++    dates=v.calendar().sessions_in_range('2026-12-14','2026-12-17')
++    f=pd.DataFrame({'Open':10.,'Close':10.,'High':11.,'Low':9.,'Adj Close':10.},index=dates)
++    assert len(v.validate_history(f,now='2026-12-18 14:00'))==4
++    with pytest.raises(ValueError):v.validate_history(f.drop(dates[1]),now='2026-12-18 14:00')
++    with pytest.raises(ValueError):v.validate_history(pd.concat([f,f.iloc[-1:]]),now='2026-12-18 14:00')
++
++
++def test_b3_calendar():
++    assert not v.calendar().is_session('2026-12-25')
++    assert v.completed_session('2026-12-18 14:00')==pd.Timestamp('2026-12-17')
++    assert v.session_lag('2026-12-16','2026-12-18 14:00')==1
++
++
++def test_selic_conversion():
++    class TestResponse:
++        def raise_for_status(self):pass
++        def json(self):return [{'data':'17/12/2026','valor':'10.00'},{'data':'18/12/2026','valor':'99.00'}]
++    session=SimpleNamespace(get=lambda *a,**k:TestResponse())
++    r=market_data.selic_for_date('2026-12-17',session=session)
++    assert r['continuous_rate']==pytest.approx(math.log(1.1)) and r['date']=='2026-12-17'
++
++
++def test_zip_duplicate(tmp_path):
++    z=tmp_path/'archive.zip'
++    with zipfile.ZipFile(z,'w') as f:
++        f.writestr('a/x.txt','a'); f.writestr('b/x.txt','b')
++    with pytest.raises(ValueError):gex.extract_recursive(z,tmp_path/'out')
++
++
++def test_zip_nested(tmp_path):
++    buf=io.BytesIO()
++    with zipfile.ZipFile(buf,'w') as f:f.writestr('a.txt','test')
++    z=tmp_path/'archive.zip'
++    with zipfile.ZipFile(z,'w') as f:f.writestr('nested.zip',buf.getvalue())
++    result=gex.extract_recursive(z,tmp_path/'out')
++    assert len(result)==1 and result[0].read_text()=='test'
++
++
++def test_walls():
++    f=pd.DataFrame({'strike':np.arange(90,111),'g':np.array([1,2,3,4,20,4,3,2,1,2,50,2,1,2,3,4,30,4,3,2,1])})
++    w=gex.select_distinct_walls(f,'g',100)
++    assert [x['strike'] for x in w]==[100,106,94]
++
++
++def test_flip_zero(monkeypatch):
++    monkeypatch.setattr(gex,'RISK_FREE_RATE',.1)
++    f=pd.DataFrame({'strike':[100,100],'time_years':[.5,.5],'iv_used':[.3,.3],'q':[.02,.02],'open_interest':[10,10],'option_type_norm':['CALL','PUT'],'selected_spot_price':[100,100]})
++    flip,curve=gex.calculate_flip_curve(f)
++    assert math.isnan(flip) and (curve.net_gex_proxy_1pct==0).all()
++
++
++def test_price_extraction():
++    idx=pd.to_datetime(['2026-12-18 14:01','2026-12-18 14:00'])
++    f=pd.DataFrame({('X.SA','Close'):[11,10],('Y.SA','Close'):[5,4]},index=idx)
++    assert worker._serie_close_de_download(f,'X.SA').iloc[-1]==11
++    assert worker._serie_close_de_download(f,'Z.SA').empty
++
++
++def payload(valid=True):
++    item={'Spot GEX':100.,'Nível Wall/Região':102.,'Nível banda':103.,'Diferença Wall↔Banda %':1.,'Wall/Região GEX':'Call W1','Banda GARCH':'+1,5σ','Rank Wall':1}
++    blocks={x['bloco']:{'principal':dict(item) if valid else None,'bandas':{'mais_15':103},'metrics':{'quality':{'eligible':True}}} for x in core.BLOCOS_CONFLUENCIA}
++    return {'cache_schema':cm.CACHE_SCHEMA,'generated_at':'2026-12-18T14:00:00-03:00','gex_reference_date':'2026-12-17','garch_data_reference':'2026-12-18','resultados':{'TEST':{'Ativo':'TEST','blocos':blocks}},'core_hashes':cm.hashes()}
++
++
++def test_cache_preservation(tmp_path):
++    path=tmp_path/'data.pkl'; cm.save_cache(payload(),path); before=path.read_bytes()
++    with pytest.raises(ValueError):cm.save_cache(payload(False),path)
++    assert path.read_bytes()==before
++    cm.save_cache(payload(),path)
++    assert path.with_name('data.previous.pkl').read_bytes()==before
++
++
++def test_backtest_no_lookahead():
++    row={'low':9,'high':10,'price':11,'wall_price':9,'band_price':10,'until':'2026-12-31'}
++    # mathematical test-only inputs; never archived as market observations
++    idx=v.calendar().sessions_in_range('2026-12-21','2026-12-23')
++    frame=pd.DataFrame({'Open':[11,10,11],'High':[12,11,12],'Low':[10.5,9.5,10.5],'Close':[11,10,11],'Stock Splits':0.,'Dividends':0.},index=idx)
++    pub='2026-12-18T14:00:00-03:00'
++    assert bt.evaluate_observation(row,frame,pub,pd.Timestamp('2026-12-22'),3)[0] is None
++    x,err=bt.evaluate_observation(row,frame,pub,pd.Timestamp('2026-12-23'),3)
++    assert not err and x['touch_zone'] and x['touch_garch'] and not x['touch_gex'] and x['reversal_end_close']
++
++
++def test_ingestion_fixture(tmp_path, monkeypatch):
++    """Minimal artificial protocol documents for parser regression, never market observations."""
++    ins=tmp_path/'IN.xml'; pr=tmp_path/'PR.xml'; pe=tmp_path/'PE.txt'
++    def instrument(i,t,body):
++        return f'<Instrm><FinInstrmId><OthrId><Id>{i}</Id></OthrId></FinInstrmId><TckrSymb>{t}</TckrSymb>{body}</Instrm>'
++    def opt(i,t,side,k):
++        return instrument(i,t,f'<OptnOnEqtsInf><UndrlygInstrmId><OthrId><Id>1</Id></OthrId></UndrlygInstrmId><OptnTp>{side}</OptnTp><OptnStyle>EURO</OptnStyle><ExrcPric>{k}</ExrcPric><XprtnDt>2027-01-15</XprtnDt><AllcnRndLot>100</AllcnRndLot><PricFctr>1</PricFctr><TradgCcy>BRL</TradgCcy></OptnOnEqtsInf>')
++    ins.write_text('<Root xmlns="urn:bvmf.100.02.xsd">'+instrument(1,'ZZZZ3','<PricFctr>1</PricFctr><TradgCcy>BRL</TradgCcy>')+opt(2,'ZZZZA100','CALL',100)+opt(3,'ZZZZM100','PUTT',100)+opt(4,'ZZZZA200','UNKNOWN',200)+'</Root>')
++    def report(i,s,oi,p):
++        return f'<PricRpt><TradDt><Dt>2026-12-17</Dt></TradDt><FinInstrmId><OthrId><Id>{i}</Id></OthrId></FinInstrmId><TckrSymb>{s}</TckrSymb><OpnIntrst>{oi}</OpnIntrst><BestBidPric>{p*.99}</BestBidPric><BestAskPric>{p*1.01}</BestAskPric><LastPric>{p}</LastPric><TradAvrgPric>{p}</TradAvrgPric><TradQty>2</TradQty><FinInstrmQty>10</FinInstrmQty><NtlFinVol>{p*10}</NtlFinVol></PricRpt>'
++    pr.write_text('<Root xmlns="urn:bvmf.217.01.xsd">'+report(1,'ZZZZ3',0,100)+report(2,'ZZZZA100',100,4)+report(3,'ZZZZM100',100,4)+report(4,'ZZZZA200',100,4)+'</Root>')
++    pe.write_text('symbol;type;style;date;strike;premium;iv\nZZZZA100;CALL;EURO;20270115;100;4;30\nZZZZM100;PUTT;EURO;20270115;100;4;30\nZZZZA200;UNKNOWN;EURO;20270115;200;4;30\n')
++    _, options=gex.parse_instruments(ins)
++    assert set(options.underlying_ticker)=={'ZZZZ3'}
++    prices=gex.parse_price_report(pr)
++    ref=gex.parse_reference_premium(pe)
++    frame=gex.build_market_base(options,prices,ref,pd.Timestamp('2026-12-17'))
++    assert len(frame)==2 and frame.attrs['oi_before_filters']['ZZZZ3|30 dias']==300
++    assert frame.attrs['universe_audit']['ZZZZ3|30 dias']['series_type_or_style_unsupported']==1
++    monkeypatch.setattr(gex,'TAXA_LIVRE_RISCO_ANUAL',.1)
++    monkeypatch.setattr(gex,'RISK_FREE_RATE',.1)
++    result,_=gex.compute_iv_gamma_gex(frame)
++    assert len(result)==2 and np.isfinite(result.gamma).all()
++    assert set(result.option_type_norm)=={'CALL','PUT'}
++    monkeypatch.setattr(gex,'gex_series',gex.prepare_panel_data(result))
++    monkeypatch.setattr(gex,'metadata',{'oi_before_filters':frame.attrs['oi_before_filters']})
++    gex.invalidate_metrics_cache()
++    try:
++        _,m=gex.get_metrics('ZZZZ3','30 dias')
++        assert m['quality']['oi_retained_pct']==pytest.approx(200/300*100) and m['quality']['eligible']
++    finally:gex.invalidate_metrics_cache()
++    prices.loc[0,'price_date']=pd.Timestamp('2026-12-16')
++    with pytest.raises(ValueError):gex.build_market_base(options,prices,ref,pd.Timestamp('2026-12-17'))
++
++
++def test_cache_rejects_wrong_direction(tmp_path):
++    p=payload()
++    p['resultados']['TEST']['blocos']['Mensal × 30D']['principal']['Banda GARCH']='-1,5σ'
++    with pytest.raises(ValueError):cm.save_cache(p,tmp_path/'bad.pkl')
