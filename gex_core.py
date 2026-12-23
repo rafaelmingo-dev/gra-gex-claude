@@ -1974,11 +1974,23 @@ def build_market_base(
         - selected_ts
     ).dt.days
 
+    # V5.2: o mesmo recorte 1..MAX_DIAS_ATE_VENCIMENTO aplicado logo abaixo é
+    # antecipado para cá. Vencimentos fora do horizonte (ex.: opções de 2028)
+    # seriam descartados de qualquer forma e não podem ser contados no calendário
+    # BVMF, que só cobre até cerca de um ano à frente.
+    usable = usable[
+        usable["calendar_days"].between(1, MAX_DIAS_ATE_VENCIMENTO)
+    ].copy()
+
     c = calendar()
+    last_calendar_session = pd.Timestamp(c.last_session).tz_localize(None).normalize()
     # BSM: sessões após a data-base até o vencimento inclusive (zero no dia-base).
     counts = {}
     for maturity in usable["maturity_date"].dropna().unique():
         maturity = pd.Timestamp(maturity)
+        if maturity > last_calendar_session:
+            counts[maturity] = np.nan  # fora da cobertura do calendário: série excluída abaixo
+            continue
         counts[maturity] = len(c.sessions_in_range(selected_ts + pd.Timedelta(days=1), maturity)) if maturity > selected_ts else 0
     usable["business_days"] = usable["maturity_date"].map(counts)
 
