@@ -11,9 +11,20 @@ BASE_MAX_SESSIONS = 2  # after latest completed session
 MIN_OI_COVERAGE = 0.50  # conservative eligibility policy, not calibrated
 MAX_REL_SPREAD = 0.50
 
-@lru_cache(maxsize=1)
+# V5.5: janelas móveis de até 12 meses + vencimentos de até 366 dias exigem
+# sessões além do padrão da biblioteca (~1 ano à frente). As sessões futuras são
+# geradas pelas regras de feriado da própria exchange_calendars.
+CALENDARIO_DIAS_A_FRENTE = 800
+
+
+@lru_cache(maxsize=4)
+def _calendar_until(end_iso):
+    return xcals.get_calendar('BVMF', end=end_iso)
+
+
 def calendar():
-    return xcals.get_calendar('BVMF')
+    end = (pd.Timestamp.now(tz=TZ).tz_localize(None).normalize() + pd.Timedelta(days=CALENDARIO_DIAS_A_FRENTE))
+    return _calendar_until(end.date().isoformat())
 
 def local_timestamp(value):
     t = pd.Timestamp(value)

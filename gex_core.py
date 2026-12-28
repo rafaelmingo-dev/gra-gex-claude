@@ -150,7 +150,7 @@ ASSET_INFO = {
 RETROCEDER_DIAS = 10
 
 # Mantemos o mesmo universo matemático já validado nas Etapas 2 e 3.
-MAX_DIAS_ATE_VENCIMENTO = 180
+MAX_DIAS_ATE_VENCIMENTO = 180  # opções com vencimento em até 180 dias a partir da data-base
 MONEYNESS_MINIMO = 0.50
 MONEYNESS_MAXIMO = 1.50
 
@@ -190,7 +190,7 @@ CONFLUENCIA_WALL_ATOL = 0.01
 #   90 dias  -> 90 pregões no gráfico + GEX de opções com DTE de 61 a 90 dias
 #   180 dias -> 180 pregões no gráfico + GEX de opções com DTE de 91 a 180 dias
 # Os quatro recortes são independentes, não cumulativos e não se sobrepõem.
-MAX_HISTORICO_PREGOES = MAX_DIAS_ATE_VENCIMENTO
+MAX_HISTORICO_PREGOES = 180  # histórico COTAHIST legado; independente da janela de vencimentos
 
 # Normalmente deixe None. Serve apenas para auditoria histórica manual.
 DATA_REFERENCIA_MANUAL = None
@@ -2324,16 +2324,17 @@ def bsm_gamma(
 
 def estimate_forwards_and_carry(pilot):
     rows = []
-
-    for (
+    # V5.4: progresso com tempo decorrido (diagnóstico da etapa no Streamlit Cloud).
+    _t0 = time.perf_counter()
+    _groups = pilot.groupby(["underlying_ticker", "maturity_date"])
+    _n_groups = int(_groups.ngroups)
+    print(f"    Forward/carry: {_n_groups:,} cadeias (ativo × vencimento) | {memory_text()}", flush=True)
+    for _i, ((
         underlying,
         maturity,
-    ), full_chain in pilot.groupby(
-        [
-            "underlying_ticker",
-            "maturity_date",
-        ]
-    ):
+    ), full_chain) in enumerate(_groups, start=1):
+        if _i % 100 == 0:
+            print(f"    Forward/carry: {_i:,}/{_n_groups:,} cadeias | {time.perf_counter() - _t0:.1f}s | {memory_text()}", flush=True)
         spot = float(
             full_chain[
                 "selected_spot_price"
@@ -2516,6 +2517,7 @@ def estimate_forwards_and_carry(pilot):
             }
         )
 
+    print(f"    Forward/carry concluído: {_n_groups:,} cadeias em {time.perf_counter() - _t0:.1f}s", flush=True)
     forward_table = pd.DataFrame(rows)
 
     valid_q = forward_table[

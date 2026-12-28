@@ -202,6 +202,16 @@ def acompanhar_worker():
         "Pode fechar ou bloquear a tela: o cálculo continua no servidor. "
         "Este quadro se atualiza sozinho a cada 5 segundos."
     )
+    try:
+        idade = time.time() - LOG_PATH.stat().st_mtime
+        decorrido = (pd.Timestamp.now(tz="America/Sao_Paulo") - pd.Timestamp(estado.get("inicio"))).total_seconds() if estado.get("inicio") else None
+        st.caption(
+            (f"Tempo decorrido: {int(decorrido // 60)} min {int(decorrido % 60):02d} s • " if decorrido is not None else "")
+            + f"Última linha do log há {int(idade)} s (o processo escreve pelo menos uma por minuto; "
+            "acima de 2 min sem linha nova indica processo parado)."
+        )
+    except Exception:
+        pass
     st.code(log_tail(25) or "Iniciando...", language="text")
     if st.button("Cancelar atualização", key="cancelar_worker"):
         cancelar_worker()
@@ -295,9 +305,9 @@ def fmt_data(v, vazio="N/D"):
 
 
 ROTULO_RADAR = {
-    "Mensal × GEX até fim do mês": "Mensal × GEX do mês",
-    "Semestral × GEX até fim do semestre": "Semestral × GEX do semestre",
-    "Anual × GEX até fim do ano": "Anual × GEX do ano",
+    "Mensal × GEX 1 mês": "Mensal · 1 mês",
+    "Semestral × GEX 6 meses": "Semestral · 6 meses",
+    "Anual × GEX 12 meses": "Anual · 12 meses",
 }
 
 
@@ -327,7 +337,7 @@ def dataframe_display(df):
 
 st.title("GARCH × GEX — CONFLUÊNCIA V5")
 st.markdown(
-    '<div class="v3-sub">Zonas de interesse • Radar W1 • Walls W2/W3 • GARCH Mensal/Semestral/Anual × GEX com vencimento dentro do mesmo período</div>',
+    '<div class="v3-sub">Zonas de interesse • Radar W1 • Walls W2/W3 • GARCH × GEX em janelas móveis de 1, 6 e 12 meses a partir da data-base</div>',
     unsafe_allow_html=True,
 )
 
@@ -410,7 +420,7 @@ import plotly.graph_objects as go
 
 # Revalidar a idade na abertura/rerun; não apresentar cotação antiga como atual.
 try:
-    base_stale = pd.Timestamp(payload.get('history_completed_session', '1900-01-01')) < completed_session() or session_lag(payload['gex_reference_date']) > BASE_MAX_SESSIONS or pd.Timestamp(payload['garch_data_reference']).to_period('M') != garch.agora_local().to_period('M')
+    base_stale = pd.Timestamp(payload.get('history_completed_session', '1900-01-01')) < completed_session() or session_lag(payload['gex_reference_date']) > BASE_MAX_SESSIONS
 except Exception:
     base_stale = True
 if base_stale:
@@ -424,7 +434,7 @@ for res in resultados.values():
 @st.fragment(run_every=60)
 def monitor_validade():
     try:
-        stale_now = pd.Timestamp(payload.get('history_completed_session','1900-01-01')) < completed_session() or session_lag(payload['gex_reference_date']) > BASE_MAX_SESSIONS or pd.Timestamp(payload['garch_data_reference']).to_period('M') != garch.agora_local().to_period('M')
+        stale_now = pd.Timestamp(payload.get('history_completed_session','1900-01-01')) < completed_session() or session_lag(payload['gex_reference_date']) > BASE_MAX_SESSIONS
     except Exception:
         stale_now = True
     expired = any(np.isfinite(core.numero_seguro(r.get('Preço atual'))) and not quote_valid(r.get('Preço atual'),r.get('Momento preço atual')) for r in resultados.values())
@@ -1641,7 +1651,7 @@ with tab3:
     janela = bloco.get("janela") or {}
     if janela:
         st.caption(
-            f"Período GARCH: {fmt_data(janela.get('periodo_inicio'))} a {fmt_data(janela.get('periodo_fim'))} • "
+            f"Horizonte: {fmt_data(janela.get('periodo_inicio'))} a {fmt_data(janela.get('periodo_fim'))} • "
             f"GEX: vencimentos de {fmt_data(janela.get('vencimento_inicial'))} a {fmt_data(janela.get('vencimento_final'))} • "
             f"vencimentos encontrados: {', '.join((bloco.get('metrics') or {}).get('maturities', [])) or 'nenhum'}"
         )
@@ -1790,10 +1800,10 @@ with tab4:
 
 - **Principal:** somente Call/Put W1.
 - **Secundária:** somente W2/W3.
-- **Mensal GARCH × GEX com vencimento até o último dia do mês.**
-- **Semestral GARCH × GEX com vencimento até 30/06 ou 31/12.**
-- **Anual GARCH × GEX com vencimento até 31/12**, limitado ao horizonte máximo da base GEX (cobertura parcial sinalizada).
-- A janela GEX é cumulativa: inclui todos os vencimentos dentro do período, e nenhum vencimento anterior ao início do período.
+- **Janelas móveis (V5.5), contadas a partir da data-base do GEX (último pregão com arquivos B3 completos):**
+  - **Mensal:** data-base até +1 mês; **Semestral:** até +6 meses; **Anual:** até +12 meses.
+  - **Banda GARCH:** centrada no fechamento da data-base, com o modelo ajustado até essa data; a variância é somada pelos pregões de cada horizonte.
+  - **GEX:** todas as opções que vencem dentro do mesmo horizonte (cumulativo), limitado a 180 dias a partir da data-base; no Semestral e no Anual a cobertura é parcial e sinalizada.
 - **GARCH puro Mensal/Semestral/Anual:** Banda, Distância e Status usam a leitura original do GARCH em relação ao Preço GARCH.
 - **Confluência inferior:** Put W1/W2/W3 pode ser comparada somente com -1,5σ e -2σ.
 - **Confluência superior:** Call W1/W2/W3 pode ser comparada somente com +1,5σ e +2σ.
@@ -1859,7 +1869,7 @@ with tab4:
 with tab5:
     st.subheader('Auditoria dos dados — V5')
     st.caption('Cobertura é proporção do OI informado pelo PriceReport antes dos filtros. OI ausente não pode ser estimado. OpnIntrst é quantidade de contratos; o multiplicador monetário por série ainda exige homologação.')
-    st.warning('GEX líquido é proxy Calls−Puts, não exposição observada dos dealers. Selic plana não é curva DI; carry q=0, quando necessário, é hipótese explícita e não dado observado. Na V5 a janela GEX cobre os vencimentos dentro do período civil da banda; a data do vencimento e o fim do período ainda podem diferir em dias.')
+    st.warning('GEX líquido é proxy Calls−Puts, não exposição observada dos dealers. Selic plana não é curva DI; carry q=0, quando necessário, é hipótese explícita e não dado observado. Na V5.5 banda GARCH e janela GEX usam as mesmas datas (data-base até +1/+6/+12 meses); vencimentos discretos podem terminar alguns dias antes do fim do horizonte.')
     meta = payload.get('gex_metadata', {})
     st.write('Fonte e referência da taxa de juros:')
     st.json(meta.get('risk_free_rate_source', {}))

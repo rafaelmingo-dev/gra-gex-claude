@@ -8,12 +8,12 @@ from pathlib import Path
 import pandas as pd
 from filelock import FileLock
 
-CACHE_SCHEMA = 6
+CACHE_SCHEMA = 7
 PROJECT_VERSION = 'GARCH × GEX — CONFLUÊNCIA V5'
 MODULE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = MODULE_DIR / '.panel_cache'
 LOCK_PATH = CACHE_DIR / 'worker.lock'
-BLOCOS_ESPERADOS = {'Mensal × GEX até fim do mês','Semestral × GEX até fim do semestre','Anual × GEX até fim do ano'}
+BLOCOS_ESPERADOS = {'Mensal × GEX 1 mês','Semestral × GEX 6 meses','Anual × GEX 12 meses'}
 CORE_FILES = ('gex_core.py','garch_core.py','confluence_core.py','panel_worker.py','validation_core.py','market_data.py','cache_manager.py','backtest_core.py','universe_core.py','zonas_core.py')
 
 def hashes(root=MODULE_DIR):

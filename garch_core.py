@@ -17,7 +17,8 @@ CAL_B3 = None
 ERRO_CALENDARIO_B3 = None
 if xcals is not None:
     try:
-        CAL_B3 = xcals.get_calendar("BVMF")
+        from validation_core import calendar as _calendar_b3
+        CAL_B3 = _calendar_b3()
     except Exception as erro:
         ERRO_CALENDARIO_B3 = str(erro)
 else:
@@ -526,7 +527,7 @@ def obter_ajuste_garch(codigo: str, historico: pd.DataFrame, data_corte: Any, aj
     data_base = raw_close.index[-1]
     esperado = data_corte - pd.Timedelta(days=1) if eh_cripto(codigo) else pd.Timestamp(CAL_B3.date_to_session(data_corte - pd.Timedelta(days=1), direction='previous')).tz_localize(None)
     if data_base.normalize() != esperado.normalize():
-        raise ValueError('Último fechamento anterior ao início do período ausente')
+        raise ValueError('Fechamento da data-base ausente no histórico Yahoo')
     if 'Adj Close' in treino.columns and treino['Adj Close'].notna().all():
         serie_retorno = treino['Adj Close'].astype(float).dropna()
     else:
@@ -578,6 +579,81 @@ def calcular_bandas_periodo(codigo: str, historico: pd.DataFrame, tipo: str, per
         raise ValueError("Bandas não finitas ou não positivas")
     bandas_cache[chave] = resultado
     return resultado
+
+# ======================================================================================
+# V5.5 — BANDAS MÓVEIS A PARTIR DA DATA-BASE
+# ======================================================================================
+# Origem = data-base do GEX (último pregão com IN/PR/PE completos). O GARCH é ajustado
+# com os retornos até a origem (inclusive) e a banda é centrada no fechamento dessa data.
+# A variância prevista é somada sobre os pregões do dia seguinte à origem até
+# origem + N meses (1, 6 ou 12). As mesmas datas definem a janela de vencimentos do GEX.
+HORIZONTES_MESES = {'MENSAL': 1, 'SEMESTRAL': 6, 'ANUAL': 12}
+
+
+def fim_horizonte_movel(tipo: str, origem: Any) -> pd.Timestamp:
+    meses = HORIZONTES_MESES[str(tipo).upper()]
+    return (normalizar_timestamp(origem).normalize() + pd.DateOffset(months=meses)).normalize()
+
+
+def horizonte_movel(codigo: str, tipo: str, origem: Any) -> tuple[int, str]:
+    origem = normalizar_timestamp(origem).normalize()
+    fim = fim_horizonte_movel(tipo, origem)
+    if eh_cripto(codigo):
+        return (int((fim - origem).days), 'dias')
+    if CAL_B3 is None:
+        raise ValueError('Calendário BVMF indisponível')
+    sessoes = CAL_B3.sessions_in_range(origem + pd.Timedelta(days=1), fim)
+    if len(sessoes) == 0:
+        raise ValueError('Horizonte sem pregões no calendário BVMF')
+    return (int(len(sessoes)), 'pregões')
+
+
+def calcular_bandas_moveis(codigo: str, historico: pd.DataFrame, tipo: str, origem: Any, ajustes_cache: dict[tuple[Any, ...], dict[str, Any]], bandas_cache: dict[tuple[Any, ...], dict[str, Any]]) -> dict[str, Any]:
+    tipo = tipo.upper()
+    origem = normalizar_timestamp(origem).normalize()
+    fim = fim_horizonte_movel(tipo, origem)
+    chave = ('MOVEL', tipo, codigo, origem.strftime('%Y-%m-%d'), HISTORICO_ANOS, DISTRIBUICAO_GARCH)
+    if chave in bandas_cache:
+        return bandas_cache[chave]
+    # data_corte = dia seguinte: o treino inclui o fechamento da origem.
+    base = obter_ajuste_garch(codigo, historico, origem + pd.Timedelta(days=1), ajustes_cache)
+    horizonte, unidade = horizonte_movel(codigo, tipo, origem)
+    previsao = base['ajuste'].forecast(horizon=horizonte, method='analytic', reindex=False)
+    variancias = previsao.variance.iloc[-1].to_numpy(dtype=float)
+    if len(variancias) != horizonte or not np.all(np.isfinite(variancias)) or np.any(variancias < 0):
+        raise ValueError(f'Previsão de variância inválida para {tipo.lower()}.')
+    variancia_periodo = float(np.sum(variancias))
+    if not np.isfinite(variancia_periodo) or variancia_periodo <= 0:
+        raise ValueError("Variância acumulada inválida")
+    sigma_periodo = math.sqrt(variancia_periodo) / 100.0
+    preco_base = base['preco_base']
+    eventos_periodo = {}
+    if not eh_cripto(codigo):
+        if 'Stock Splits' not in historico or 'Dividends' not in historico:
+            raise ValueError('Eventos societários não informados pela fonte')
+        # Só importa evento DEPOIS da origem: o preço de hoje seria comparado com
+        # uma banda em outra escala nominal.
+        eventos = historico.loc[historico.index.normalize() > origem]
+        for col in ('Stock Splits', 'Dividends', 'Capital Gains'):
+            if col in eventos:
+                eventos_periodo[col] = int(eventos[col].fillna(0).ne(0).sum())
+        if eventos_periodo.get('Stock Splits', 0):
+            raise ValueError('Split/grupamento após a data-base; escala nominal não homologada')
+    meses = HORIZONTES_MESES[tipo]
+    resultado = {'codigo': codigo, 'tipo': tipo, 'modo': 'movel', 'meses': meses,
+                 'rotulo': f"{origem:%d/%m/%Y} + {meses} {'mês' if meses == 1 else 'meses'} (até {fim:%d/%m/%Y})",
+                 'periodo_inicio': origem, 'periodo_fim': fim, 'data_base': base['data_base'], 'preco_base': preco_base,
+                 'sigma': sigma_periodo, 'vol_pct': sigma_periodo * 100.0,
+                 'menos_2': preco_base * math.exp(-2.0 * sigma_periodo), 'menos_15': preco_base * math.exp(-1.5 * sigma_periodo),
+                 'mais_15': preco_base * math.exp(1.5 * sigma_periodo), 'mais_2': preco_base * math.exp(2.0 * sigma_periodo),
+                 'horizonte': horizonte, 'unidade_horizonte': unidade, 'convergencia': base['convergencia'],
+                 'eventos_periodo': eventos_periodo, 'treino_n': base['treino_n'], 'treino_inicio': base['treino_inicio'],
+                 'treino_fim': base['treino_fim'], 'parametros': base['parametros']}
+    if not all(np.isfinite(resultado[k]) and resultado[k] > 0 for k in ("menos_2", "menos_15", "mais_15", "mais_2")):
+        raise ValueError("Bandas não finitas ou não positivas")
+    bandas_cache[chave] = resultado
+    return resultado
+
 
 def analisar_status(preco: float, bandas: dict[str, Any]) -> tuple[str, str, float, int]:
     if preco >= bandas['mais_2']:

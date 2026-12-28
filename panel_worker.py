@@ -323,8 +323,6 @@ def refresh_quotes(output):
     from validation_core import completed_session
     if pd.Timestamp(payload.get('history_completed_session', '1900-01-01')) < completed_session():
         raise ValueError('Novo fechamento diário: revalidar histórico e eventos societários com atualização completa')
-    if pd.Timestamp(payload['garch_data_reference']).to_period('M') != garch.agora_local().to_period('M'):
-        raise ValueError('Novo período GARCH; atualizar painel completo')
     quotes = buscar_precos_atuais(list(payload['resultados']), garch)
     for asset, result in payload['resultados'].items():
         core.atualizar_preco_resultado(result, quotes.get(asset, {}))
@@ -432,7 +430,7 @@ def main() -> int:
         )
 
         try:
-            gd = core.calcular_garch_ativo(ativo, data_ref)
+            gd = core.calcular_garch_ativo(ativo, data_ref, origem=gex_reference_date)
         except Exception as exc:
             erros[ativo] = f"GARCH — {type(exc).__name__}: {exc}"
             log(f"{ativo} falhou no GARCH: {erros[ativo]}")
@@ -595,6 +593,17 @@ if __name__ == "__main__":
         # Outro worker já está rodando: não altera o estado dele.
         log("Outra atualização já está em andamento; esta foi ignorada.")
         raise SystemExit(3)
+    def _sinal_de_vida(_t0=time.time()):
+        """V5.4: uma linha por minuto prova que o processo está vivo (e mostra a memória)."""
+        while True:
+            time.sleep(60)
+            log(f"ativo há {int(time.time() - _t0)}s | {mem_text()}")
+    import threading as _threading
+    _threading.Thread(target=_sinal_de_vida, daemon=True).start()
+    # V5.4: a cada 4 min grava no log a pilha de chamadas (arquivo:linha) de todas as
+    # threads. Se uma etapa travar, o log mostra exatamente onde.
+    import faulthandler as _faulthandler
+    _faulthandler.dump_traceback_later(240, repeat=True, file=sys.stdout)
     try:
         _inicio = read_status().get("inicio")
         try:

@@ -13,13 +13,12 @@ import gex_core as gex
 # ======================================================================================
 # GARCH × GEX — NÚCLEO DO PAINEL V5
 # ======================================================================================
-# V5 (alteração solicitada): o GEX de cada bloco usa TODAS as séries cujo
-# vencimento cai dentro do mesmo período civil da banda GARCH (janela cumulativa):
-#   GARCH Mensal    × GEX com vencimento até o último dia do mês
-#   GARCH Semestral × GEX com vencimento até 30/06 ou 31/12
-#   GARCH Anual     × GEX com vencimento até 31/12 (limitado ao máximo de
-#                     MAX_DIAS_ATE_VENCIMENTO da base; cobertura parcial sinalizada)
-# Vencimentos anteriores ao início do período (base GEX do mês anterior) não entram.
+# V5.5 (alteração solicitada): janelas MÓVEIS a partir da data-base do GEX.
+#   Mensal    = data-base até +1 mês   (banda GARCH e vencimentos GEX)
+#   Semestral = data-base até +6 meses
+#   Anual     = data-base até +12 meses (GEX limitado a MAX_DIAS_ATE_VENCIMENTO;
+#               cobertura parcial sinalizada)
+# A banda é centrada no fechamento da data-base, com o GARCH ajustado até ela.
 #
 # Regras preservadas da V3/V4:
 # Principal   = somente W1
@@ -49,9 +48,9 @@ BANDAS_SUPERIORES = (
 )
 
 BLOCOS_CONFLUENCIA = [
-    {"bloco": "Mensal × GEX até fim do mês", "garch_periodo": "MENSAL", "gex_horizonte": "Vencimentos até o fim do mês", "curto": "Mês"},
-    {"bloco": "Semestral × GEX até fim do semestre", "garch_periodo": "SEMESTRAL", "gex_horizonte": "Vencimentos até o fim do semestre", "curto": "Semestre"},
-    {"bloco": "Anual × GEX até fim do ano", "garch_periodo": "ANUAL", "gex_horizonte": "Vencimentos até o fim do ano", "curto": "Ano"},
+    {"bloco": "Mensal × GEX 1 mês", "garch_periodo": "MENSAL", "gex_horizonte": "Vencimentos da data-base até +1 mês", "curto": "1M"},
+    {"bloco": "Semestral × GEX 6 meses", "garch_periodo": "SEMESTRAL", "gex_horizonte": "Vencimentos da data-base até +6 meses", "curto": "6M"},
+    {"bloco": "Anual × GEX 12 meses", "garch_periodo": "ANUAL", "gex_horizonte": "Vencimentos da data-base até +12 meses", "curto": "12M"},
 ]
 NOMES_BLOCOS = tuple(b["bloco"] for b in BLOCOS_CONFLUENCIA)
 
@@ -60,9 +59,9 @@ INCLUIR_BTC_ANUAL = True
 
 def validar_configuracao() -> None:
     esperado = [
-        ("Mensal × GEX até fim do mês", "MENSAL"),
-        ("Semestral × GEX até fim do semestre", "SEMESTRAL"),
-        ("Anual × GEX até fim do ano", "ANUAL"),
+        ("Mensal × GEX 1 mês", "MENSAL"),
+        ("Semestral × GEX 6 meses", "SEMESTRAL"),
+        ("Anual × GEX 12 meses", "ANUAL"),
     ]
     atual = [(b["bloco"], b["garch_periodo"]) for b in BLOCOS_CONFLUENCIA]
     if atual != esperado:
@@ -84,22 +83,21 @@ def validar_configuracao() -> None:
 validar_configuracao()
 
 
-def janela_gex_periodo(garch_periodo: str, gex_reference_date: Any, garch_data_reference: Any) -> dict[str, Any]:
-    """Janela de vencimentos do GEX alinhada ao período civil da banda GARCH.
+def janela_gex_periodo(garch_periodo: str, gex_reference_date: Any, garch_data_reference: Any = None) -> dict[str, Any]:
+    """V5.5 — janela MÓVEL: da data-base do GEX até data-base + 1, 6 ou 12 meses.
 
-    - início: dia seguinte à data-base GEX, nunca antes do início do período;
-    - fim: último dia do período, limitado ao horizonte máximo da base GEX;
-    - cobertura_parcial: True quando o período termina depois do horizonte máximo.
+    Mesmas datas da banda GARCH móvel (garch.fim_horizonte_movel). O fim é limitado
+    ao horizonte máximo da base GEX; se o horizonte passar dele, cobertura_parcial=True.
+    `garch_data_reference` fica só por compatibilidade de assinatura.
     """
     ref = pd.Timestamp(gex_reference_date).normalize()
-    inicio_periodo = garch.inicio_periodo(garch_periodo, garch_data_reference)
-    fim_periodo = garch.fim_periodo(garch_periodo, inicio_periodo)
+    fim_periodo = garch.fim_horizonte_movel(garch_periodo, ref)
     limite_base = ref + pd.Timedelta(days=int(gex.MAX_DIAS_ATE_VENCIMENTO))
-    venc_inicio = max(ref + pd.Timedelta(days=1), inicio_periodo)
+    venc_inicio = ref + pd.Timedelta(days=1)
     venc_fim = min(fim_periodo, limite_base)
     return {
         "periodo": str(garch_periodo).upper(),
-        "periodo_inicio": inicio_periodo,
+        "periodo_inicio": ref,
         "periodo_fim": fim_periodo,
         "gex_data_base": ref,
         "vencimento_inicial": venc_inicio,
@@ -573,10 +571,20 @@ def calcular_atr(historico: pd.DataFrame, periodos: int = ATR_PERIODOS) -> dict[
     return {"atr": atr, "atr_periodos": int(periodos), "atr_data": str(pd.Timestamp(historico.index[-1]).date()), "atr_metodo": "SMA do True Range"}
 
 
-def calcular_garch_ativo(ativo: str, data_referencia: pd.Timestamp | None = None) -> dict[str, Any]:
-    """Executa o mesmo motor GARCH para um ativo, sem Streamlit."""
+def calcular_garch_ativo(ativo: str, data_referencia: pd.Timestamp | None = None, origem: Any = None) -> dict[str, Any]:
+    """Executa o motor GARCH (bandas móveis V5.5) para um ativo, sem Streamlit.
+
+    origem = data-base das bandas (para ativos B3, a data-base do GEX). Sem origem:
+    último pregão concluído (B3) ou o dia anterior em UTC (cripto).
+    """
     if data_referencia is None:
         data_referencia = garch.agora_local().normalize()
+    if origem is None:
+        if garch.eh_cripto(ativo):
+            origem = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta(days=1)
+        else:
+            from validation_core import completed_session
+            origem = completed_session()
     historico = garch.baixar_historico_diario(ativo)
     preco_atual, intervalo, momento = garch.baixar_preco_mais_recente(ativo, historico)
 
@@ -587,11 +595,11 @@ def calcular_garch_ativo(ativo: str, data_referencia: pd.Timestamp | None = None
 
     for periodo in (("ANUAL",) if garch.eh_cripto(ativo) else ("MENSAL", "SEMESTRAL", "ANUAL")):
         try:
-            bandas[periodo] = garch.calcular_bandas_periodo(
+            bandas[periodo] = garch.calcular_bandas_moveis(
                 ativo,
                 historico,
                 periodo,
-                garch.inicio_periodo(periodo, data_referencia),
+                origem,
                 ajustes_cache,
                 bandas_cache,
             )
