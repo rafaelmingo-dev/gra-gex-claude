@@ -2580,6 +2580,7 @@ def estimate_forwards_and_carry(pilot):
 
 def compute_iv_gamma_gex(pilot):
     pilot = pilot.copy()
+    pilot.attrs = {}  # V5.6: sem metadados no cálculo (pandas faria deepcopy a cada coluna)
 
     pilot["option_type_norm"] = (
         pilot["option_type"]
@@ -3122,6 +3123,9 @@ def run_full_pipeline(force=False):
         expected_symbol_by_id=expected_symbol_by_id,
     )
     price_duplicates_info = prices.attrs.get("price_report_duplicates", {})
+    # V5.6: metadados em DataFrame.attrs são copiados (deepcopy) a cada acesso de
+    # coluna pelo pandas; nas etapas seguintes isso custava ~1 s por cadeia no Cloud.
+    prices.attrs = {}
     del expected_symbol_by_id
     del relevant_price_ids
     gc.collect()
@@ -3178,6 +3182,7 @@ def run_full_pipeline(force=False):
     coverage_by_maturity_info = market_base.attrs.get("oi_before_filters_by_maturity", {})
     oi_diagnostic = market_base.attrs.get("oi_diagnostic", {})
     universe_audit = market_base.attrs.get("universe_audit", {})
+    market_base.attrs = {}  # V5.6: ver nota acima (deepcopy de attrs por coluna)
     ATIVOS_PILOTO = sorted(market_base["underlying_ticker"].unique())
     print("\nExecutando motor de IV/Gamma/GEX...")
     result, forward_table = (

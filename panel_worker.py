@@ -600,10 +600,11 @@ if __name__ == "__main__":
             log(f"ativo há {int(time.time() - _t0)}s | {mem_text()}")
     import threading as _threading
     _threading.Thread(target=_sinal_de_vida, daemon=True).start()
-    # V5.4: a cada 4 min grava no log a pilha de chamadas (arquivo:linha) de todas as
-    # threads. Se uma etapa travar, o log mostra exatamente onde.
+    # V5.6: o despejo periódico de pilha (dump_traceback_later, V5.4) foi removido:
+    # o log real terminou no meio de um despejo com sinal 11. Mantém-se apenas o
+    # registro de falha fatal, que só escreve se o processo cair por conta própria.
     import faulthandler as _faulthandler
-    _faulthandler.dump_traceback_later(240, repeat=True, file=sys.stdout)
+    _faulthandler.enable(file=sys.stdout)
     try:
         _inicio = read_status().get("inicio")
         try:
