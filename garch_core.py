@@ -12,7 +12,7 @@ try:
     import exchange_calendars as xcals
 except Exception:
     xcals = None
-from validation_core import validate_fit, validate_history, completed_session, quote_valid
+from validation_core import validate_fit, validate_history, completed_session, quote_valid, recortar_historico_continuo
 CAL_B3 = None
 ERRO_CALENDARIO_B3 = None
 if xcals is not None:
@@ -352,7 +352,8 @@ def baixar_historico_diario(codigo: str) -> pd.DataFrame:
         df = df.sort_index()
         ultimo = (pd.Timestamp.now(tz='UTC').tz_localize(None).normalize() - pd.Timedelta(days=1)) if eh_cripto(codigo) else completed_session()
         df = df.loc[df.index.normalize() <= ultimo]
-        validate_history(df, crypto=eh_cripto(codigo))
+        df, qualidade = recortar_historico_continuo(df, crypto=eh_cripto(codigo))
+        df.attrs['qualidade_historico'] = qualidade
 
         if len(df) < MIN_OBSERVACOES:
             raise ValueError(

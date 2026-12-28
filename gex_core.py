@@ -1105,6 +1105,21 @@ def load_b3_price_history(
     return history
 
 
+def release_xml_element(element):
+    """Libera o elemento lido e TODOS os blocos já processados acima dele (V5.2).
+
+    Nos arquivos B3 cada registro vem envelopado (ex.: BizGrp > Document >
+    InstrmInf > Instrm). Limpar só os irmãos do próprio elemento deixava os
+    envelopes anteriores — com cabeçalhos — acumulando na memória.
+    """
+    element.clear()
+    while element.getprevious() is not None:
+        del element.getparent()[0]
+    for ancestor in element.iterancestors():
+        while ancestor.getprevious() is not None:
+            del ancestor.getparent()[0]
+
+
 def child_text(
     element,
     path,
@@ -1202,9 +1217,7 @@ def parse_instruments(path):
             spot_factors[instrument_id] = factor.text.strip() if factor is not None and factor.text else None
             spot_currencies[instrument_id] = currency.text.strip() if currency is not None and currency.text else None
 
-        element.clear()
-        while element.getprevious() is not None:
-            del element.getparent()[0]
+        release_xml_element(element)
 
         if instrument_count % 50000 == 0:
             print(
@@ -1328,9 +1341,7 @@ def parse_instruments(path):
                         )
                     )
 
-        element.clear()
-        while element.getprevious() is not None:
-            del element.getparent()[0]
+        release_xml_element(element)
 
     del context
     del ticker_by_id, spot_factors, spot_currencies
@@ -1547,9 +1558,7 @@ def parse_price_report(path, relevant_instrument_ids=None, expected_symbol_by_id
                 )
             )
 
-        element.clear()
-        while element.getprevious() is not None:
-            del element.getparent()[0]
+        release_xml_element(element)
 
         if count % 20000 == 0:
             print(
@@ -3078,7 +3087,19 @@ def run_full_pipeline(force=False):
     instrument_count = int(len(instruments))
     del instruments
     gc.collect()
-    print(f"    Após Cadastro | {memory_text()}")
+    # V5.3: o painel cruza GEX com GARCH de ações/units/ETFs (histórico Yahoo .SA).
+    # Opções sobre disponível/futuros (OptnOnSpotAndFutrsInf: milho, café, boi...)
+    # não têm esse histórico e só consumiam memória e tempo até falhar no GARCH.
+    futures_mask = options["record_type"].ne("OptnOnEqtsInf")
+    removed_underlyings = sorted(options.loc[futures_mask, "underlying_ticker"].dropna().unique())
+    if futures_mask.any():
+        options = options.loc[~futures_mask].reset_index(drop=True)
+        print(
+            f"    Opções sobre futuros/disponível removidas: {int(futures_mask.sum()):,} séries; "
+            f"{len(removed_underlyings)} ativos-objeto (ex.: {', '.join(removed_underlyings[:8])})"
+        )
+    del futures_mask
+    print(f"    Após Cadastro | opções sobre ações/units/ETFs: {len(options):,} | {memory_text()}")
 
     # As duas colunas já são strings vindas do XML; não criamos Series astype(str)
     # adicionais. O mesmo set é reutilizado dentro de parse_price_report().
@@ -3190,6 +3211,7 @@ def run_full_pipeline(force=False):
         "requested_date": requested_date.isoformat(),
         "assets": sorted(result["underlying_ticker"].unique()),
         "discovered_assets": discovered_assets,
+        "removed_non_equity_underlyings": removed_underlyings,
         "max_days_to_expiry": MAX_DIAS_ATE_VENCIMENTO,
         "moneyness_range": [
             MONEYNESS_MINIMO,

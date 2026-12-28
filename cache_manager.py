@@ -90,3 +90,46 @@ def save_cache(payload,path,*,quotes_only=False):
 def worker_lock():
     CACHE_DIR.mkdir(parents=True,exist_ok=True)
     return FileLock(str(LOCK_PATH),timeout=0)
+
+
+# V5.3 — execução desacoplada da página: estado e log em disco.
+STATUS_PATH = CACHE_DIR / 'worker_status.json'
+LOG_PATH = CACHE_DIR / 'worker.log'
+
+
+def worker_running() -> bool:
+    """True se algum worker segura o lock agora (o SO solta o lock se o processo morre)."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(LOCK_PATH), timeout=0)
+    try:
+        lock.acquire(timeout=0)
+    except Exception:
+        return True
+    lock.release()
+    return False
+
+
+def write_status(**fields) -> None:
+    import json
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_bytes(STATUS_PATH, json.dumps(fields, ensure_ascii=False, default=str).encode('utf-8'))
+
+
+def read_status() -> dict:
+    import json
+    try:
+        return json.loads(STATUS_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+
+
+def log_tail(n_lines: int = 40, max_bytes: int = 65536) -> str:
+    try:
+        with LOG_PATH.open('rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().decode('utf-8', errors='replace')
+    except Exception:
+        return ''
+    return '\n'.join(data.splitlines()[-n_lines:])

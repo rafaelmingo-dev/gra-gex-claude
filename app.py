@@ -10,17 +10,14 @@ import pickle
 import subprocess
 import sys
 import zipfile
-from collections import deque
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-from cache_manager import CACHE_SCHEMA, hashes, read_cache
+from cache_manager import CACHE_SCHEMA, hashes, read_cache, worker_running, write_status, read_status, log_tail, LOG_PATH
 from validation_core import quote_valid, session_lag, BASE_MAX_SESSIONS, completed_session
-import threading
-import queue
 import time
 MODULE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = MODULE_DIR / ".panel_cache"
@@ -104,114 +101,139 @@ def carregar_cache():
     return payload, None
 
 
-def ultimas_linhas(linhas, n=16):
-    seq = list(linhas)
-    return "\n".join(seq[-n:])
+@st.cache_resource
+def _processos_worker():
+    """Guarda os Popen deste servidor para colher o código de saída (evita zumbis)."""
+    return {}
 
 
-def executar_worker(force_gex: bool, quotes_only: bool = False):
-    """Executa B3/GEX/GARCH em processo separado e preserva o cache anterior em falha."""
+def iniciar_worker(force_gex: bool, quotes_only: bool = False):
+    """V5.3: inicia o worker em segundo plano, desligado da sessão do navegador.
+
+    O progresso vai para .panel_cache/worker.log e o estado para worker_status.json.
+    Fechar/recarregar a página não interrompe o cálculo; um segundo clique não
+    dispara outro processo enquanto o primeiro segura o lock.
+    """
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-    cmd = [
-        sys.executable,
-        str(WORKER_FILE),
-        "--output",
-        str(CACHE_FILE),
-    ]
-
+    if worker_running():
+        return False, "Já existe uma atualização em andamento."
+    cmd = [sys.executable, str(WORKER_FILE), "--output", str(CACHE_FILE)]
     if force_gex:
         cmd.append("--force-gex")
     if quotes_only:
         cmd.append("--quotes-only")
-
     env = os.environ.copy()
-    env.update(
-        {
-            "PYTHONUNBUFFERED": "1",
-            "MPLBACKEND": "Agg",
-            "OMP_NUM_THREADS": "1",
-            "OPENBLAS_NUM_THREADS": "1",
-            "MKL_NUM_THREADS": "1",
-            "NUMEXPR_NUM_THREADS": "1",
-            "MALLOC_ARENA_MAX": "2",
-        }
-    )
-
-    status = st.status(
-        "Atualizando cotações..." if quotes_only else "Atualizando B3, GEX, GARCH e confluências...",
-        expanded=True,
-    )
-
-    log_box = st.empty()
-    # Mantém somente uma janela recente na memória. O histórico completo continua
-    # disponível nos Cloud Logs porque cada linha também é reimpressa no stdout.
-    linhas = deque(maxlen=400)
-
+    env.update({
+        "PYTHONUNBUFFERED": "1", "MPLBACKEND": "Agg", "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1",
+        "MALLOC_ARENA_MAX": "2",
+    })
+    inicio = pd.Timestamp.now(tz="America/Sao_Paulo").isoformat()
+    write_status(estado="executando", inicio=inicio, tipo="cotacoes" if quotes_only else "completa")
     try:
+        log_file = open(LOG_PATH, "w", encoding="utf-8")
         process = subprocess.Popen(
-            cmd,
-            cwd=str(MODULE_DIR),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
+            cmd, cwd=str(MODULE_DIR), stdout=log_file, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, env=env, start_new_session=True,
         )
+        log_file.close()
     except Exception as exc:
-        status.update(label="Falha ao iniciar atualização.", state="error")
+        write_status(estado="erro", inicio=inicio, erro=f"Falha ao iniciar: {type(exc).__name__}: {exc}")
         return False, f"{type(exc).__name__}: {exc}"
+    _processos_worker()[process.pid] = process
+    if read_status().get("estado") == "executando":  # não sobrescreve um fim já registrado pelo worker
+        write_status(estado="executando", inicio=inicio, tipo="cotacoes" if quotes_only else "completa", pid=process.pid)
+    # Dá ao worker tempo de adquirir o lock antes do próximo rerun.
+    for _ in range(20):
+        if worker_running() or process.poll() is not None:
+            break
+        time.sleep(0.25)
+    return True, None
 
-    assert process.stdout is not None
 
-    q = queue.Queue(maxsize=1000)
-    def read_lines():
-        for raw in process.stdout:
+def colher_processos():
+    """Colhe processos encerrados; detecta morte sem status final (ex.: falta de memória)."""
+    procs = _processos_worker()
+    for pid, proc in list(procs.items()):
+        code = proc.poll()
+        if code is None:
+            continue
+        del procs[pid]
+        estado = read_status()
+        if estado.get("estado") == "executando":
+            if code == -9:
+                motivo = "processo encerrado à força pelo sistema (sinal 9); causa provável: falta de memória"
+            elif code < 0:
+                motivo = f"processo encerrado pelo sinal {-code}"
+            else:
+                motivo = f"processo terminou com código {code} sem registrar resultado"
+            write_status(estado="erro", inicio=estado.get("inicio"),
+                         fim=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat(), erro=motivo)
+
+
+def cancelar_worker():
+    """Encerra o grupo do worker pelo PID registrado (funciona mesmo após reinício da página)."""
+    estado = read_status()
+    pid = estado.get("pid")
+    write_status(estado="erro", inicio=estado.get("inicio"),
+                 fim=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat(), erro="atualização cancelada pelo usuário")
+    alvos = {int(pid)} if pid else set()
+    alvos |= {p for p, proc in _processos_worker().items() if proc.poll() is None}
+    for alvo in alvos:
+        try:
+            os.killpg(alvo, 15)
+        except Exception:
             try:
-                q.put_nowait(raw.rstrip())
-            except queue.Full:
+                os.kill(alvo, 15)
+            except Exception:
                 pass
-    reader = threading.Thread(target=read_lines, daemon=True)
-    reader.start()
-    deadline = time.monotonic() + (300 if quotes_only else 3600)
-    try:
-        while reader.is_alive() or not q.empty() or process.poll() is None:
-            if time.monotonic() >= deadline:
-                raise TimeoutError('Tempo máximo de atualização excedido')
-            try:
-                line = q.get(timeout=0.25)
-            except queue.Empty:
-                continue
-            if line:
-                linhas.append(line)
-                print(line, flush=True)
-                log_box.code(ultimas_linhas(linhas), language='text')
-        return_code = process.wait(timeout=5)
-    except BaseException as exc:
-        if process.poll() is None:
-            process.terminate()
-            try: process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill(); process.wait()
-        if not isinstance(exc, Exception):
-            raise
-        status.update(label='Atualização interrompida.', state='error')
-        return False, str(exc)
-    finally:
-        process.stdout.close()
 
-    if return_code != 0:
-        status.update(
-            label=f"Atualização falhou (worker retornou {return_code}).",
-            state="error",
-        )
-        return False, ultimas_linhas(linhas, 30)
 
-    status.update(
-        label="Atualização concluída. Carregando o painel...",
-        state="complete",
+@st.fragment(run_every=5)
+def acompanhar_worker():
+    """Atualiza só este bloco a cada 5 s; quando o worker termina, recarrega a página."""
+    colher_processos()
+    if not worker_running():
+        st.rerun(scope="app")
+    estado = read_status()
+    tipo = "das cotações" if estado.get("tipo") == "cotacoes" else "completa (B3, GEX, GARCH e zonas)"
+    st.info(
+        f"⏳ Atualização {tipo} em andamento desde {fmt_momento(estado.get('inicio'))}. "
+        "Pode fechar ou bloquear a tela: o cálculo continua no servidor. "
+        "Este quadro se atualiza sozinho a cada 5 segundos."
     )
-    return True, ultimas_linhas(linhas, 30)
+    st.code(log_tail(25) or "Iniciando...", language="text")
+    if st.button("Cancelar atualização", key="cancelar_worker"):
+        cancelar_worker()
+        time.sleep(1)
+        st.rerun(scope="app")
+
+
+def painel_execucao():
+    """Mostra a atualização em andamento (auto-atualiza) ou o erro da última.
+
+    Enquanto houver worker rodando, a página para aqui (st.stop) depois de
+    agendar o próximo refresh; nenhum botão pode iniciar outro processo."""
+    colher_processos()
+    estado = read_status()
+    if worker_running():
+        acompanhar_worker()
+        st.stop()
+    if estado.get("estado") == "executando":
+        # Status "executando" sem lock e sem processo neste servidor: o worker morreu
+        # sem registrar fim (reinício do app ou encerramento pelo sistema).
+        write_status(estado="erro", inicio=estado.get("inicio"),
+                     fim=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat(),
+                     erro="a atualização foi interrompida antes de terminar (reinício do app ou falta de memória)")
+        estado = read_status()
+    if estado.get("estado") == "erro" and st.session_state.get("_erro_visto") != estado.get("fim"):
+        st.error(f"A última atualização não terminou: {estado.get('erro') or 'erro não informado'}. "
+                 "O último cache válido, se existir, foi preservado.")
+        with st.expander("Log da última atualização", expanded=True):
+            st.code(log_tail(60), language="text")
+        if st.button("Ocultar aviso", key="ocultar_erro"):
+            st.session_state["_erro_visto"] = estado.get("fim")
+            st.rerun()
 
 
 # ======================================================================================
@@ -309,6 +331,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+# V5.3: estado da execução em segundo plano (antes de qualquer botão).
+painel_execucao()
+
 payload, cache_error = carregar_cache()
 
 # Quando já existe cache válido, a atualização fica em uma linha própria,
@@ -356,31 +381,18 @@ o cache depois que todas as etapas terminarem.
     )
 
     if st.button("▶ Preparar painel agora", type="primary"):
-        ok, mensagem = executar_worker(force_gex=False)
-
-        if ok:
-            st.rerun()
-        else:
-            st.error(
-                "A preparação não terminou. O processo principal do Streamlit permaneceu ativo."
-            )
-            if mensagem:
-                st.code(mensagem, language="text")
+        ok, mensagem = iniciar_worker(force_gex=False)
+        if not ok and mensagem:
+            st.warning(mensagem)
+        st.rerun()
 
     st.stop()
 
 if atualizar or atualizar_precos:
-    ok, mensagem = executar_worker(force_gex=atualizar, quotes_only=atualizar_precos and not atualizar)
-
-    if ok:
-        st.rerun()
-    else:
-        st.error(
-            "A atualização falhou, mas o último cache válido foi preservado. "
-            "O painel abaixo continua utilizando a base anterior."
-        )
-        if mensagem:
-            st.code(mensagem, language="text")
+    ok, mensagem = iniciar_worker(force_gex=atualizar, quotes_only=atualizar_precos and not atualizar)
+    if not ok and mensagem:
+        st.warning(mensagem)
+    st.rerun()
 
 
 # ======================================================================================

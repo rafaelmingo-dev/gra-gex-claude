@@ -602,7 +602,7 @@ def calcular_garch_ativo(ativo: str, data_referencia: pd.Timestamp | None = None
 
     return {
         "ok": any(b is not None for b in bandas.values()),
-        "historico": {"fonte":"Yahoo Finance OHLC diário", "observacoes":len(historico), "inicio":str(historico.index[0]), "fim":str(historico.index[-1]), "sha256_hash_pandas":__import__("hashlib").sha256(pd.util.hash_pandas_object(historico,index=True).to_numpy().tobytes()).hexdigest()} if isinstance(historico,pd.DataFrame) and not historico.empty else {},
+        "historico": {"fonte":"Yahoo Finance OHLC diário", "observacoes":len(historico), "inicio":str(historico.index[0]), "fim":str(historico.index[-1]), "qualidade":dict(historico.attrs.get("qualidade_historico", {})), "sha256_hash_pandas":__import__("hashlib").sha256(pd.util.hash_pandas_object(historico,index=True).to_numpy().tobytes()).hexdigest()} if isinstance(historico,pd.DataFrame) and not historico.empty else {},
         "atr": calcular_atr(historico),
         "preco": float(preco_atual),
         "intervalo": intervalo,

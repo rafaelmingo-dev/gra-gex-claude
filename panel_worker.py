@@ -451,9 +451,11 @@ def main() -> int:
             erros[ativo] = str(partial)
         gc.collect()
 
+        q = (gd.get("historico") or {}).get("qualidade") or {}
         log(
             f"GARCH {ativo} concluído | válidos={len(garch_resultados)} | "
-            f"{mem_text()}"
+            f"histórico desde {q.get('inicio_efetivo', 'N/D')} ({q.get('observacoes_usadas', 'N/D')} pregões; "
+            f"falhas no Yahoo descartadas={q.get('sessoes_ausentes_ou_invalidas', 0)}) | {mem_text()}"
         )
 
     if not garch_resultados:
@@ -584,11 +586,35 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    from filelock import Timeout as _LockTimeout
+    from cache_manager import write_status, read_status
     try:
-        with worker_lock():
-            raise SystemExit(main())
-    except SystemExit:
-        raise
-    except Exception as exc:
-        log(f"ERRO FATAL: {type(exc).__name__}: {exc}")
-        raise
+        lock = worker_lock()
+        lock.acquire(timeout=0)
+    except _LockTimeout:
+        # Outro worker já está rodando: não altera o estado dele.
+        log("Outra atualização já está em andamento; esta foi ignorada.")
+        raise SystemExit(3)
+    try:
+        _inicio = read_status().get("inicio")
+        try:
+            code = main()
+        except SystemExit as _exit:
+            code = _exit.code if isinstance(_exit.code, int) else 1
+        except BaseException as exc:
+            import traceback
+            log(f"ERRO FATAL: {type(exc).__name__}: {exc}")
+            traceback.print_exc()
+            sys.stdout.flush()
+            write_status(estado="erro", inicio=_inicio, fim=pd.Timestamp.now(tz=TIMEZONE_LOCAL).isoformat(),
+                         erro=f"{type(exc).__name__}: {exc}")
+            raise SystemExit(1)
+        write_status(estado="concluido" if code == 0 else "erro", inicio=_inicio,
+                     fim=pd.Timestamp.now(tz=TIMEZONE_LOCAL).isoformat(), codigo=code,
+                     erro=None if code == 0 else f"worker retornou {code}")
+        raise SystemExit(code)
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            pass

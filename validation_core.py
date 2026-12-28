@@ -92,3 +92,75 @@ def validate_history(df, *, crypto=False, now=None):
     if len(df.index.normalize().difference(expected)):
         raise ValueError('histórico contém sessão não concluída ou inválida')
     return df
+
+
+def recortar_historico_continuo(df, *, crypto=False, now=None):
+    """V5.3 — usa o trecho contínuo mais recente do histórico, sem inventar dados.
+
+    1) linhas em datas que não são pregão (ou dia, para cripto) são removidas;
+    2) linhas com OHLC/Adj Close não finito, ≤ 0 ou inconsistente, e datas repetidas
+       com valores diferentes, são tratadas como falha naquela data;
+    3) o histórico é cortado logo após a última sessão ausente/inválida, de modo que
+       todos os retornos diários usados sejam de sessões consecutivas reais;
+    4) a última sessão concluída precisa estar presente.
+    Retorna (df_recortado, info). O resultado passa pela validate_history estrita.
+    """
+    now = local_timestamp(now if now is not None else pd.Timestamp.now(tz=TZ))
+    if df is None or df.empty:
+        raise ValueError('histórico vazio')
+    df = df.copy()
+    df.index = pd.to_datetime(df.index)
+    if df.index.hasnans:
+        df = df.loc[~df.index.isna()]
+    df = df.sort_index()
+    cols = ['Open', 'High', 'Low', 'Close'] + (['Adj Close'] if 'Adj Close' in df else [])
+    norm = df.index.normalize()
+    if crypto:
+        last = now.tz_convert('UTC').tz_localize(None).normalize() - pd.Timedelta(days=1)
+        expected = pd.date_range(norm[0], last, freq='D')
+    else:
+        last = completed_session(now)
+        expected = calendar().sessions_in_range(norm[0], last)
+    expected = pd.DatetimeIndex(expected).tz_localize(None) if getattr(expected, 'tz', None) else pd.DatetimeIndex(expected)
+    if len(expected) == 0:
+        raise ValueError('histórico sem sessões esperadas')
+    in_expected = norm.isin(expected)
+    removed_non_session = int((~in_expected).sum())
+    df = df.loc[in_expected]
+    norm = df.index.normalize()
+    vals = df[cols].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+    bad = ~np.isfinite(vals).all(axis=1) | (vals <= 0).any(axis=1)
+    hi = df['High'].to_numpy(dtype=float); lo = df['Low'].to_numpy(dtype=float)
+    op = df['Open'].to_numpy(dtype=float); cl = df['Close'].to_numpy(dtype=float)
+    with np.errstate(invalid='ignore'):
+        bad |= (hi < np.fmax(np.fmax(op, cl), lo)) | (lo > np.fmin(np.fmin(op, cl), hi))
+    # Datas repetidas: idênticas → uma linha; divergentes → falha naquela data.
+    dup_all = norm.duplicated(keep=False)
+    bad_dates = set(norm[bad])
+    if dup_all.any():
+        sub = df.loc[dup_all, cols]
+        for d, grp in sub.groupby(norm[dup_all]):
+            if len(grp.drop_duplicates()) > 1:
+                bad_dates.add(d)
+    keep = ~norm.isin(list(bad_dates)) & ~norm.duplicated(keep='first')
+    clean = df.loc[keep]
+    present = pd.DatetimeIndex(clean.index.normalize())
+    missing = expected.difference(present)
+    info = {
+        'linhas_fora_de_pregao_removidas': removed_non_session,
+        'datas_invalidas': len(bad_dates),
+        'sessoes_ausentes_ou_invalidas': int(len(missing)),
+        'inicio_original': str(expected[0].date()),
+    }
+    if last not in set(present):
+        raise ValueError('histórico diário defasado (última sessão concluída ausente ou inválida)')
+    if len(missing):
+        corte = missing.max()
+        clean = clean.loc[clean.index.normalize() > corte]
+        info['ultima_falha'] = str(pd.Timestamp(corte).date())
+    info['inicio_efetivo'] = str(clean.index[0].date()) if len(clean) else None
+    info['observacoes_usadas'] = int(len(clean))
+    if clean.empty:
+        raise ValueError('nenhum trecho contínuo válido')
+    validate_history(clean, crypto=crypto, now=now)
+    return clean, info
