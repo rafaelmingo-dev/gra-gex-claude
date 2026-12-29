@@ -9,8 +9,10 @@ Wall do mesmo lado (Call × superior, Put × inferior). Uma Wall de janela compa
 (ex.: "6M=12M", mesmos vencimentos por causa do limite de 180 dias) vale para os dois
 períodos. Gamma Flip da mesma janela entra só em zona já existente.
 
-Status pelo preço (regra do usuário): no lado Put, oportunidade é o preço romper para
-BAIXO da zona (passar da Put Wall e da banda inferior do mesmo período).
+Status pelo preço (regra do usuário, simétrica): no lado Put, oportunidade é o preço
+romper para BAIXO da zona (passar da Put Wall e da banda inferior do mesmo período);
+no lado Call, é o preço romper para CIMA da zona (passar da Call Wall e da banda
+superior do mesmo período).
 
 Item 3 — Leitura operacional: ordena pela distância do Preço atual até a zona,
 mostra a largura da zona em % e em ATR, e um risco/retorno geométrico:
@@ -195,12 +197,13 @@ def avaliar_zonas_preco(zonas: list[dict], preco_atual: Any, atr: Any, stop_atr_
             rompeu = True
         elif preco < lo:
             dist = lo - preco
-            papel = "RESISTÊNCIA (zona Call acima do preço)"
+            papel = "AGUARDANDO (zona Call acima do preço)"
             entrada = lo
             compra = False
         else:
+            # Regra do usuário (espelho do lado Put): preço rompeu para cima a Call Wall e a banda superior.
             dist = preco - hi
-            papel = "ROMPEU PARA CIMA (preço acima da zona Call)"
+            papel = "OPORTUNIDADE (preço rompeu a zona Call para cima)"
             entrada = float("nan")
             compra = False
             rompeu = True

@@ -1458,23 +1458,21 @@ with tab0:
 
     def _tipo_zona(papel, lado):
         papel = str(papel)
+        put = "Put" in str(lado)
         if papel.startswith("OPORTUNIDADE"):
-            return "✅ Oportunidade: rompeu Put Wall + banda"
+            return "✅⬇️ Oportunidade: rompeu Put Wall + banda inferior" if put else "✅⬆️ Oportunidade: rompeu Call Wall + banda superior"
         if papel == "NA ZONA":
-            return "🎯 Na zona (Put)" if "Put" in str(lado) else "🎯 Na zona (Call)"
+            return "🎯 Na zona (Put)" if put else "🎯 Na zona (Call)"
         if papel.startswith("AGUARDANDO"):
-            return "⏳ Aguardando (Put abaixo)"
-        if papel.startswith("RESISTÊNCIA"):
-            return "🔴 Resistência acima (Call)"
-        if papel.startswith("ROMPEU PARA CIMA"):
-            return "⬆️ Rompeu para cima (Call)"
+            return "⏳ Aguardando (zona Put abaixo)" if put else "⏳ Aguardando (zona Call acima)"
         return "N/D"
 
     st.subheader("Zonas de interesse")
     st.caption(
         "Zona = Wall GEX e banda GARCH do MESMO período e do mesmo lado, juntas "
         "(1 mês × banda Mensal, 6 meses × Semestral, 12 meses × Anual; Put com banda inferior, Call com superior). "
-        "✅ Oportunidade = preço rompeu para baixo a Put Wall e a banda inferior do período. "
+        "✅ Oportunidade = preço rompeu para baixo a Put Wall e a banda inferior do período, "
+        "ou para cima a Call Wall e a banda superior do período. "
         "Ordem: oportunidades, preço na zona, depois as demais pela distância. Não é ordem de compra/venda."
     )
     z1, z2, z3 = st.columns(3)
@@ -1531,7 +1529,7 @@ with tab0:
             "Período": df_zonas["Período"],
             "Faixa (R$)": [f"{fmt_num(a)} – {fmt_num(b)}" for a, b in zip(df_zonas["Zona inferior"], df_zonas["Zona superior"])],
             "Distância": [
-                (f"passou {fmt_pct(v)}" if str(pz).startswith(("OPORTUNIDADE", "ROMPEU")) else fmt_pct(v))
+                (f"passou {fmt_pct(v)}" if str(pz).startswith("OPORTUNIDADE") else fmt_pct(v))
                 for v, pz in zip(df_zonas["Dist Preço→Zona %"], df_zonas["Papel da zona"])
             ],
             "Força": [f"{int(n)} fontes" + (" · W1" if w1 else "") for n, w1 in zip(df_zonas["Fontes"], df_zonas["Tem W1"])],
@@ -1937,7 +1935,7 @@ with tab4:
 - **Confluência superior:** Call W1/W2/W3 pode ser comparada somente com +1,5σ e +2σ.
 - **Combinações cruzadas inválidas:** Call × banda inferior e Put × banda superior não participam da seleção.
 - **Banda da confluência:** dentro dos pareamentos direcionais válidos da camada, vence a menor Confluência %. Ela pode ser diferente da banda GARCH mais próxima do preço.
-- **Zonas de interesse (V5.8):** banda GARCH e Wall do **mesmo período** e do mesmo lado (1 mês × Mensal, 6 meses × Semestral, 12 meses × Anual; Put × bandas inferiores, Call × superiores) a até a tolerância escolhida, medida pelo Spot GEX, formam uma zona; Gamma Flip da mesma janela entra só em zona existente. Status: ⏳ aguardando (Put abaixo do preço), 🎯 na zona, ✅ oportunidade (preço rompeu para baixo a Put Wall e a banda inferior do período); do lado Call: 🔴 resistência acima, 🎯 na zona, ⬆️ rompeu para cima. Ordem: oportunidades, na zona, depois distância.
+- **Zonas de interesse (V5.8):** banda GARCH e Wall do **mesmo período** e do mesmo lado (1 mês × Mensal, 6 meses × Semestral, 12 meses × Anual; Put × bandas inferiores, Call × superiores) a até a tolerância escolhida, medida pelo Spot GEX, formam uma zona; Gamma Flip da mesma janela entra só em zona existente. Status (regra simétrica): ⏳ aguardando (preço ainda não chegou), 🎯 na zona, ✅ oportunidade — preço rompeu para baixo a Put Wall e a banda inferior do período, ou para cima a Call Wall e a banda superior do período. Ordem: oportunidades, na zona, depois distância.
 - **Risco/retorno de referência:** entrada na borda da zona mais próxima do preço; stop na borda oposta ± múltiplo do ATR14; alvo no centro da zona de confluência mais próxima do outro lado do preço. É geometria, não previsão.
 - **Confluência GARCH × GEX (%):** `|Wall/Região GEX − Banda GARCH| / Spot GEX × 100`.
 - **Preço atual:** cotação independente do mercado, usada somente para posição/distância até a zona e para exibição.
