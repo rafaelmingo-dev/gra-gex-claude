@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """Zonas de interesse V5 (itens 2 e 3).
 
-Item 2 — Clusters: agrupa, por lado, todos os níveis estruturais já calculados
-(bandas GARCH Mensal/Semestral/Anual, Call/Put W1–W3 de cada janela e Gamma Flip)
-que ficam a no máximo `tolerancia_pct` (normalizada pelo Spot GEX, mesma régua da
-Confluência %) uns dos outros. Uma zona só é "de confluência" quando contém ao
-menos uma banda GARCH e uma Wall do MESMO lado (Call × superior, Put × inferior).
+Item 2 — Clusters (regra V5.8, do usuário): uma zona junta, por lado e POR PERÍODO,
+banda GARCH e Wall do MESMO período — banda Mensal com Wall da janela de 1 mês,
+Semestral com 6 meses, Anual com 12 meses — que ficam a no máximo `tolerancia_pct`
+(normalizada pelo Spot GEX) uma da outra. Precisa de ao menos uma banda GARCH e uma
+Wall do mesmo lado (Call × superior, Put × inferior). Uma Wall de janela compartilhada
+(ex.: "6M=12M", mesmos vencimentos por causa do limite de 180 dias) vale para os dois
+períodos. Gamma Flip da mesma janela entra só em zona já existente.
+
+Status pelo preço (regra do usuário): no lado Put, oportunidade é o preço romper para
+BAIXO da zona (passar da Put Wall e da banda inferior do mesmo período).
 
 Item 3 — Leitura operacional: ordena pela distância do Preço atual até a zona,
 mostra a largura da zona em % e em ATR, e um risco/retorno geométrico:
@@ -73,17 +78,34 @@ def _agrupar_lado(niveis: list[dict], flips: list[dict], spot: float, tolerancia
     return zonas
 
 
+PERIODOS_ZONA = (("MENSAL", "1M", "1 mês"), ("SEMESTRAL", "6M", "6 meses"), ("ANUAL", "12M", "12 meses"))
+_CURTO_PARA_PERIODO = {c: p for p, c, _ in PERIODOS_ZONA}
+ROTULO_PERIODO = {p: r for p, _, r in PERIODOS_ZONA}
+
+
+def _periodos_do_nivel(n: dict) -> set[str]:
+    """Períodos GARCH a que um nível pertence. Wall/Flip: janelas do rótulo curto ("6M=12M")."""
+    per = str(n.get("periodo") or "")
+    if per.upper() in ROTULO_PERIODO:
+        return {per.upper()}
+    return {_CURTO_PARA_PERIODO[c] for c in per.split("=") if c in _CURTO_PARA_PERIODO}
+
+
 def construir_zonas_ativo(ativo_resultado: dict[str, Any], tolerancia_pct: float = TOLERANCIA_PADRAO_PCT) -> list[dict[str, Any]]:
-    """Zonas estruturais (independentes do preço) de um ativo."""
+    """Zonas estruturais (independentes do preço) de um ativo, uma lista por período."""
     spot = _num(ativo_resultado.get("Spot GEX"))
     if not (math.isfinite(spot) and spot > 0) or not (math.isfinite(tolerancia_pct) and tolerancia_pct > 0):
         return []
     niveis = [n for n in (ativo_resultado.get("niveis") or []) if math.isfinite(_num(n.get("nivel"))) and _num(n.get("nivel")) > 0]
-    flips = [n for n in niveis if n["tipo"] == "FLIP"]
     zonas = []
-    for lado in ("inferior", "superior"):
-        candidatos = [n for n in niveis if n["lado"] == lado and n["tipo"] in ("GARCH", "WALL")]
-        zonas.extend(_agrupar_lado(candidatos, flips, spot, tolerancia_pct, lado))
+    for periodo, _curto, _rot in PERIODOS_ZONA:
+        do_periodo = [n for n in niveis if periodo in _periodos_do_nivel(n)]
+        flips = [n for n in do_periodo if n["tipo"] == "FLIP"]
+        for lado in ("inferior", "superior"):
+            candidatos = [n for n in do_periodo if n["lado"] == lado and n["tipo"] in ("GARCH", "WALL")]
+            for z in _agrupar_lado(candidatos, flips, spot, tolerancia_pct, lado):
+                z["periodo"] = periodo
+                zonas.append(z)
 
     saida = []
     for z in zonas:
@@ -96,6 +118,8 @@ def construir_zonas_ativo(ativo_resultado: dict[str, Any], tolerancia_pct: float
         largura = z["superior"] - z["inferior"]
         saida.append({
             "Ativo": ativo_resultado.get("Ativo"),
+            "Período": ROTULO_PERIODO[z["periodo"]],
+            "periodo_garch": z["periodo"],
             "Lado da estrutura": "Put × bandas inferiores" if z["lado_estrutura"] == "inferior" else "Call × bandas superiores",
             "lado_estrutura": z["lado_estrutura"],
             "Zona inferior": float(z["inferior"]),
@@ -150,27 +174,48 @@ def avaliar_zonas_preco(zonas: list[dict], preco_atual: Any, atr: Any, stop_atr_
             saida.append(r)
             continue
 
+        put = z["lado_estrutura"] == "inferior"
+        rompeu = False
         if lo <= preco <= hi:
             dist = 0.0
-            papel = "PREÇO DENTRO DA ZONA"
+            papel = "NA ZONA"
             entrada = preco
-            compra = z["lado_estrutura"] == "inferior"
-        elif hi < preco:
+            compra = put
+        elif put and preco > hi:
             dist = preco - hi
-            papel = "SUPORTE (zona abaixo do preço)"
+            papel = "AGUARDANDO (zona Put abaixo do preço)"
             entrada = hi
             compra = True
-        else:
+        elif put:
+            # Regra do usuário: preço rompeu para baixo a Put Wall e a banda inferior do período.
             dist = lo - preco
-            papel = "RESISTÊNCIA (zona acima do preço)"
+            papel = "OPORTUNIDADE (preço rompeu a zona Put para baixo)"
+            entrada = float("nan")
+            compra = True
+            rompeu = True
+        elif preco < lo:
+            dist = lo - preco
+            papel = "RESISTÊNCIA (zona Call acima do preço)"
             entrada = lo
             compra = False
+        else:
+            dist = preco - hi
+            papel = "ROMPEU PARA CIMA (preço acima da zona Call)"
+            entrada = float("nan")
+            compra = False
+            rompeu = True
 
         r["Papel da zona"] = papel
+        r["Prioridade"] = 0 if papel.startswith("OPORTUNIDADE") else (1 if papel == "NA ZONA" else 2)
         r["Dist Preço→Zona R$"] = float(dist)
         r["Dist Preço→Zona %"] = float(dist / preco * 100.0)
         r["Dist Preço→Zona em ATR"] = float(dist / atr) if math.isfinite(atr) and atr > 0 else float("nan")
         r["Entrada ref."] = float(entrada)
+        if rompeu:
+            # Preço já passou da zona: entrada/stop/alvo geométricos não se aplicam.
+            r["Alvo (zona oposta)"] = "Preço já passou da zona: entrada/stop/alvo não se aplicam"
+            saida.append(r)
+            continue
 
         if math.isfinite(atr) and atr > 0 and math.isfinite(stop_atr_mult) and stop_atr_mult >= 0:
             stop = lo - stop_atr_mult * atr if compra else hi + stop_atr_mult * atr
@@ -201,10 +246,14 @@ def dataframe_zonas(resultados: dict[str, dict[str, Any]], tolerancia_pct: float
     df = pd.DataFrame(linhas)
     if df.empty:
         return df
-    df = df.drop(columns=["lado_estrutura"], errors="ignore")
+    df = df.drop(columns=["lado_estrutura", "periodo_garch"], errors="ignore")
+    if "Prioridade" not in df.columns:
+        df["Prioridade"] = 3
+    df["Prioridade"] = pd.to_numeric(df["Prioridade"], errors="coerce").fillna(3)
+    # Oportunidades primeiro, depois preço na zona, depois as demais pela distância.
     df = df.sort_values(
-        ["Dist Preço→Zona %", "Fontes", "Ativo", "Zona inferior"],
-        ascending=[True, False, True, True],
+        ["Prioridade", "Dist Preço→Zona %", "Fontes", "Ativo", "Zona inferior"],
+        ascending=[True, True, False, True, True],
         na_position="last",
     ).reset_index(drop=True)
     return df
