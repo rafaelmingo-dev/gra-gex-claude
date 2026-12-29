@@ -1438,35 +1438,68 @@ tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs(
 with tab0:
     import zonas_core as zonas
 
-    st.subheader("Zonas de interesse — GARCH × GEX entre períodos")
+    def _preco_referencia(res):
+        """Preço para as zonas: cotação ao vivo válida; fora dela, o último preço real
+        obtido no cálculo (Preço GARCH), com a origem indicada. Nada é estimado."""
+        vivo = core.numero_seguro(res.get("Preço atual"))
+        if np.isfinite(vivo) and vivo > 0:
+            return vivo, f"ao vivo {fmt_momento(res.get('Momento preço atual'))[-5:]}"
+        ultimo = core.numero_seguro(res.get("Preço GARCH"))
+        if np.isfinite(ultimo) and ultimo > 0:
+            return ultimo, f"último fechamento {fmt_data(res.get('Momento preço GARCH'))}"
+        return np.nan, "N/D"
+
+    def _encurtar(texto):
+        trocas = (("GARCH Mensal", "GARCH 1M"), ("GARCH Semestral", "GARCH 6M"), ("GARCH Anual", "GARCH 12M"),
+                  ("Gamma Flip", "Flip"), (" + ", " · "))
+        for a, b in trocas:
+            texto = str(texto).replace(a, b)
+        return texto
+
+    def _tipo_zona(papel, lado):
+        if str(papel).startswith("SUPORTE"):
+            return "🟢 Suporte"
+        if str(papel).startswith("RESISTÊNCIA"):
+            return "🔴 Resistência"
+        if str(papel).startswith("PREÇO DENTRO"):
+            return "🎯 Preço na zona"
+        return "Suporte (Put)" if "Put" in str(lado) else "Resistência (Call)"
+
+    st.subheader("Zonas de interesse")
     st.caption(
-        "Cada zona reúne, do mesmo lado, bandas GARCH (Mensal/Semestral/Anual) e Walls GEX "
-        "(Call com bandas superiores, Put com bandas inferiores) que ficam a até a tolerância "
-        "abaixo, medida pelo Spot GEX. Gamma Flip entra como fonte extra quando cabe na zona. "
-        "Ordenação: menor distância do Preço atual até a zona e, em empate, mais fontes. "
-        "Não é sinal de compra/venda: confirme no preço antes de abrir posição."
+        "Onde bandas GARCH e Walls GEX do mesmo lado se encontram (Put com bandas inferiores = suporte; "
+        "Call com bandas superiores = resistência). Ordenado pela distância do preço. "
+        "Não é sinal de compra/venda: confirme no preço."
     )
     z1, z2, z3 = st.columns(3)
     tolerancia = z1.number_input(
-        "Tolerância da zona (% do Spot GEX)", min_value=0.05, max_value=10.0,
+        "Largura máx. da zona (% do preço)", min_value=0.05, max_value=10.0,
         value=float(zonas.TOLERANCIA_PADRAO_PCT), step=0.05, format="%.2f", key="zona_tol",
-        help="Largura máxima de uma zona. Padrão 1%, o mesmo limiar visual ⭐ CONF <1% do Radar W1.",
+        help="Níveis a até esta distância entre si formam uma zona (medida pelo Spot GEX).",
     )
-    stop_mult = z2.number_input(
-        "Folga do stop além da zona (× ATR14)", min_value=0.0, max_value=5.0,
-        value=float(zonas.STOP_ATR_MULT_PADRAO), step=0.1, format="%.1f", key="zona_stop",
-        help="Política ajustável, não calibrada estatisticamente.",
-    )
-    dist_max = z3.number_input(
+    dist_max = z2.number_input(
         "Mostrar zonas a até X% do preço (0 = todas)", min_value=0.0, max_value=100.0,
         value=0.0, step=0.5, format="%.1f", key="zona_dist",
     )
+    stop_mult = z3.number_input(
+        "Folga do stop (× ATR14)", min_value=0.0, max_value=5.0,
+        value=float(zonas.STOP_ATR_MULT_PADRAO), step=0.1, format="%.1f", key="zona_stop",
+        help="Usado só na tabela de detalhes (entrada/stop/alvo). Política ajustável, não calibrada.",
+    )
 
-    df_zonas = zonas.dataframe_zonas(resultados, tolerancia, stop_mult)
+    resultados_zona, fonte_preco = {}, {}
+    for _ativo, _res in resultados.items():
+        _p, _f = _preco_referencia(_res)
+        _copia = dict(_res)
+        _copia["Preço atual"] = _p
+        resultados_zona[_ativo] = _copia
+        fonte_preco[_ativo] = _f
+
+    df_zonas = zonas.dataframe_zonas(resultados_zona, tolerancia, stop_mult)
     if df_zonas.empty:
         st.info(
-            "Nenhuma zona com banda GARCH e Wall GEX do mesmo lado dentro da tolerância. "
-            "Isso pode ocorrer por falta de GEX elegível, de banda válida ou porque os níveis estão afastados."
+            "Nenhuma zona: não há banda GARCH e Wall GEX do mesmo lado dentro da largura escolhida. "
+            "Aumente a largura máxima para ver confluências mais folgadas."
         )
     else:
         if dist_max > 0:
@@ -1474,26 +1507,62 @@ with tab0:
         ativos_sel = st.multiselect("Filtrar ativos", sorted(df_zonas["Ativo"].dropna().unique()), key="zona_ativos")
         if ativos_sel:
             df_zonas = df_zonas[df_zonas["Ativo"].isin(ativos_sel)]
-        cols_zona = [
-            "Ativo", "Papel da zona", "Preço atual", "Zona inferior", "Zona superior",
-            "Dist Preço→Zona %", "Dist Preço→Zona em ATR", "Fontes", "Períodos GARCH distintos",
-            "Walls", "Tem W1", "Tem Gamma Flip", "Largura zona % Spot", "Largura zona em ATR",
-            "Entrada ref.", "Stop ref.", "Alvo ref.", "Retorno/Risco", "Componentes", "Alvo (zona oposta)",
-        ]
-        st.caption(f"{len(df_zonas)} zona(s).")
-        dataframe_display(df_zonas[[c for c in cols_zona if c in df_zonas.columns]])
-        with st.expander("Todas as colunas das zonas", expanded=False):
-            dataframe_display(df_zonas)
+
+        rapida = pd.DataFrame({
+            "Ativo": df_zonas["Ativo"],
+            "Preço": [fmt_num(v) for v in df_zonas["Preço atual"]],
+            "Zona": [f"{_tipo_zona(p, l)}" for p, l in zip(df_zonas["Papel da zona"], df_zonas["Lado da estrutura"])],
+            "Faixa (R$)": [f"{fmt_num(a)} – {fmt_num(b)}" for a, b in zip(df_zonas["Zona inferior"], df_zonas["Zona superior"])],
+            "Distância": [fmt_pct(v) for v in df_zonas["Dist Preço→Zona %"]],
+            "Força": [f"{int(n)} fontes" + (" · W1" if w1 else "") for n, w1 in zip(df_zonas["Fontes"], df_zonas["Tem W1"])],
+            "Composição": [_encurtar(c) for c in df_zonas["Componentes"]],
+        })
+        st.caption(f"{len(rapida)} zona(s). Preço: cotação ao vivo quando válida; fora do pregão, o último preço disponível (ver detalhes).")
+        st.dataframe(rapida, width="stretch", hide_index=True, height=min(820, 38 * (len(rapida) + 1)))
+
+        with st.expander("Detalhes: entrada, stop, alvo e risco/retorno de referência", expanded=False):
+            det = pd.DataFrame({
+                "Ativo": df_zonas["Ativo"],
+                "Faixa (R$)": [f"{fmt_num(a)} – {fmt_num(b)}" for a, b in zip(df_zonas["Zona inferior"], df_zonas["Zona superior"])],
+                "Preço usado": [f"{fmt_num(p)} ({fonte_preco.get(a, 'N/D')})" for a, p in zip(df_zonas["Ativo"], df_zonas["Preço atual"])],
+                "Dist. em ATR": [fmt_num(v) for v in df_zonas["Dist Preço→Zona em ATR"]],
+                "Largura em ATR": [fmt_num(v) for v in df_zonas["Largura zona em ATR"]],
+                "Entrada": [fmt_num(v) for v in df_zonas["Entrada ref."]],
+                "Stop": [fmt_num(v) for v in df_zonas["Stop ref."]],
+                "Alvo": [fmt_num(v) for v in df_zonas["Alvo ref."]],
+                "Retorno/Risco": [fmt_num(v) for v in df_zonas["Retorno/Risco"]],
+                "Alvo vem de": [_encurtar(v) for v in df_zonas["Alvo (zona oposta)"]],
+            })
+            st.dataframe(det, width="stretch", hide_index=True, height=min(820, 38 * (len(det) + 1)))
+            st.caption(
+                "Entrada = borda da zona mais próxima do preço (ou o preço, se já está dentro). "
+                "Stop = borda oposta ± folga × ATR14 (média simples do True Range de 14 pregões). "
+                "Alvo = centro da zona de confluência mais próxima do outro lado do preço. Geometria, não previsão."
+            )
         st.download_button(
-            "Baixar zonas (CSV)", df_zonas.to_csv(index=False).encode("utf-8-sig"),
+            "Baixar zonas (CSV completo)", df_zonas.to_csv(index=False).encode("utf-8-sig"),
             "zonas_interesse_v5.csv", "text/csv", key="zona_csv",
         )
-    st.caption(
-        "Entrada ref. = borda da zona mais próxima do preço (ou o preço, se já está dentro). "
-        "Stop ref. = borda oposta ± folga × ATR14 (média simples do True Range de 14 pregões). "
-        "Alvo ref. = centro da zona de confluência mais próxima do outro lado do preço. "
-        "Sem preço atual válido ou sem ATR, os campos ficam vazios."
-    )
+
+    with st.expander("Bandas GARCH por ativo (níveis de cada horizonte)", expanded=False):
+        linhas_b = []
+        for _ativo, _res in resultados.items():
+            for _per, _rot in (("MENSAL", "1 mês"), ("SEMESTRAL", "6 meses"), ("ANUAL", "12 meses")):
+                _b = bandas_garch_do_periodo(_res, _per)
+                if not _b:
+                    continue
+                linhas_b.append({
+                    "Ativo": _ativo, "Horizonte": _rot,
+                    "Base": f"{fmt_num(_b.get('preco_base'))} ({fmt_data(_b.get('periodo_inicio'))})",
+                    "Até": fmt_data(_b.get("periodo_fim")),
+                    "−2σ": fmt_num(_b.get("menos_2")), "−1,5σ": fmt_num(_b.get("menos_15")),
+                    "+1,5σ": fmt_num(_b.get("mais_15")), "+2σ": fmt_num(_b.get("mais_2")),
+                    "σ do horizonte": fmt_pct(_b.get("vol_pct")),
+                })
+        if linhas_b:
+            st.dataframe(pd.DataFrame(linhas_b), width="stretch", hide_index=True, height=min(820, 38 * (len(linhas_b) + 1)))
+        else:
+            st.info("Nenhuma banda GARCH válida no cache.")
 
 
 with tab1:
