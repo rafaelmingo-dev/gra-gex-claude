@@ -1544,23 +1544,63 @@ with tab0:
             "zonas_interesse_v5.csv", "text/csv", key="zona_csv",
         )
 
-    with st.expander("Bandas GARCH por ativo (níveis de cada horizonte)", expanded=False):
+    def _posicao_garch(preco, b):
+        """Posição do preço em relação às bandas de um horizonte (só comparação, sem estimar)."""
+        niveis = {
+            "−2σ": core.numero_seguro(b.get("menos_2")), "−1,5σ": core.numero_seguro(b.get("menos_15")),
+            "+1,5σ": core.numero_seguro(b.get("mais_15")), "+2σ": core.numero_seguro(b.get("mais_2")),
+        }
+        if not np.isfinite(preco) or preco <= 0 or not all(np.isfinite(v) for v in niveis.values()):
+            return "N/D", "N/D"
+        m2, m15, p15, p2 = niveis["−2σ"], niveis["−1,5σ"], niveis["+1,5σ"], niveis["+2σ"]
+        if preco < m2:
+            pos = "⬇️ Abaixo de −2σ"
+        elif preco < m15:
+            pos = "🟢 Entre −2σ e −1,5σ"
+        elif preco <= p15:
+            pos = "⚪ Dentro (−1,5σ a +1,5σ)"
+        elif preco <= p2:
+            pos = "🔴 Entre +1,5σ e +2σ"
+        else:
+            pos = "⬆️ Acima de +2σ"
+        nome, nivel = min(niveis.items(), key=lambda kv: abs(kv[1] - preco))
+        dist = (nivel - preco) / preco * 100.0
+        lado = "acima do preço" if dist > 0 else ("abaixo do preço" if dist < 0 else "no preço")
+        return pos, f"{nome} ({fmt_num(nivel)}) · {fmt_pct(abs(dist))} {lado}"
+
+    with st.expander("Bandas GARCH por ativo — onde o preço está em cada horizonte", expanded=False):
+        st.caption(
+            "Para cada ativo e horizonte (1, 6 e 12 meses a partir da data-base): o preço usado "
+            "(ao vivo ou último fechamento), em que faixa ele está em relação às bandas e qual banda "
+            "está mais perto, com a distância. Só GARCH; não mede confluência com GEX."
+        )
         linhas_b = []
         for _ativo, _res in resultados.items():
+            _p, _f = _preco_referencia(_res)
             for _per, _rot in (("MENSAL", "1 mês"), ("SEMESTRAL", "6 meses"), ("ANUAL", "12 meses")):
                 _b = bandas_garch_do_periodo(_res, _per)
                 if not _b:
                     continue
+                _pos, _prox = _posicao_garch(_p, _b)
                 linhas_b.append({
                     "Ativo": _ativo, "Horizonte": _rot,
-                    "Base": f"{fmt_num(_b.get('preco_base'))} ({fmt_data(_b.get('periodo_inicio'))})",
-                    "Até": fmt_data(_b.get("periodo_fim")),
+                    "Preço": f"{fmt_num(_p)} ({_f})",
+                    "Posição do preço": _pos,
+                    "Banda mais próxima": _prox,
                     "−2σ": fmt_num(_b.get("menos_2")), "−1,5σ": fmt_num(_b.get("menos_15")),
                     "+1,5σ": fmt_num(_b.get("mais_15")), "+2σ": fmt_num(_b.get("mais_2")),
+                    "Base": f"{fmt_num(_b.get('preco_base'))} ({fmt_data(_b.get('periodo_inicio'))})",
+                    "Até": fmt_data(_b.get("periodo_fim")),
                     "σ do horizonte": fmt_pct(_b.get("vol_pct")),
                 })
         if linhas_b:
-            st.dataframe(pd.DataFrame(linhas_b), width="stretch", hide_index=True, height=min(820, 38 * (len(linhas_b) + 1)))
+            df_b = pd.DataFrame(linhas_b)
+            ativos_b = st.multiselect("Filtrar ativos (bandas)", sorted(df_b["Ativo"].unique()), key="banda_ativos")
+            if ativos_b:
+                df_b = df_b[df_b["Ativo"].isin(ativos_b)]
+            if st.checkbox("Mostrar só horizontes com preço fora da faixa ±1,5σ", key="banda_fora"):
+                df_b = df_b[~df_b["Posição do preço"].str.startswith(("⚪", "N/D"))]
+            st.dataframe(df_b, width="stretch", hide_index=True, height=min(820, 38 * (len(df_b) + 1)))
         else:
             st.info("Nenhuma banda GARCH válida no cache.")
 
