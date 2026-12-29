@@ -75,9 +75,12 @@ def validate_fit(fit):
     names = ['omega','alpha[1]','alpha[2]','beta[1]','beta[2]']
     v = [float(p[k]) for k in names]
     if v[0] <= 0 or min(v[1:]) < 0 or sum(v[1:]) >= 1:
-        raise ValueError('GARCH sem variância positiva estacionária')
+        raise ValueError(
+            'GARCH sem variância positiva estacionária '
+            f'(ω={v[0]:.6g}; persistência α1+α2+β1+β2={sum(v[1:]):.6f}; precisa ser < 1)'
+        )
 
-def validate_history(df, *, crypto=False, now=None):
+def validate_history(df, *, crypto=False, now=None, ausencias_permitidas=None):
     now = local_timestamp(now if now is not None else pd.Timestamp.now(tz=TZ))
     if df.empty or df.index.has_duplicates or df.index.normalize().has_duplicates or df.index.hasnans:
         raise ValueError('histórico vazio ou datas duplicadas/inválidas')
@@ -98,6 +101,8 @@ def validate_history(df, *, crypto=False, now=None):
     if len(expected) == 0 or df.index[-1].normalize() < last:
         raise ValueError('histórico diário defasado')
     missing = expected.difference(df.index.normalize())
+    if ausencias_permitidas is not None and len(missing):
+        missing = missing.difference(pd.DatetimeIndex(ausencias_permitidas))
     if len(missing):
         raise ValueError(f'histórico com {len(missing)} sessão(ões)/dia(s) ausente(s)')
     if len(df.index.normalize().difference(expected)):
@@ -105,14 +110,23 @@ def validate_history(df, *, crypto=False, now=None):
     return df
 
 
-def recortar_historico_continuo(df, *, crypto=False, now=None):
+# V5.8: até este número de sessões ausentes/inválidas em todo o histórico, o histórico
+# NÃO é cortado; só os retornos que atravessam essas sessões são descartados.
+MAX_FALHAS_ISOLADAS = 5
+COLUNA_RETORNO_VALIDO = '_retorno_valido'
+
+
+def recortar_historico_continuo(df, *, crypto=False, now=None, max_falhas=None):
     """V5.3 — usa o trecho contínuo mais recente do histórico, sem inventar dados.
 
     1) linhas em datas que não são pregão (ou dia, para cripto) são removidas;
     2) linhas com OHLC/Adj Close não finito, ≤ 0 ou inconsistente, e datas repetidas
        com valores diferentes, são tratadas como falha naquela data;
-    3) o histórico é cortado logo após a última sessão ausente/inválida, de modo que
-       todos os retornos diários usados sejam de sessões consecutivas reais;
+    3) V5.8: com até MAX_FALHAS_ISOLADAS sessões ausentes/inválidas, o histórico é
+       mantido e a coluna _retorno_valido marca False na sessão seguinte a cada falha
+       (o retorno que atravessa a falha é descartado; nenhum preço é criado);
+       acima disso, o histórico é cortado logo após a última sessão ausente/inválida,
+       de modo que todos os retornos diários usados sejam de sessões consecutivas reais;
     4) a última sessão concluída precisa estar presente.
     Retorna (df_recortado, info). O resultado passa pela validate_history estrita.
     """
@@ -165,13 +179,35 @@ def recortar_historico_continuo(df, *, crypto=False, now=None):
     }
     if last not in set(present):
         raise ValueError('histórico diário defasado (última sessão concluída ausente ou inválida)')
-    if len(missing):
+    limite = MAX_FALHAS_ISOLADAS if max_falhas is None else int(max_falhas)
+    datas_falha = [str(pd.Timestamp(d).date()) for d in missing]
+    info['datas_falha'] = datas_falha[:20] + (['...'] if len(datas_falha) > 20 else [])
+    permitidas = None
+    if len(missing) and len(missing) <= limite:
+        # Falhas isoladas: mantém o histórico; descarta só o retorno que atravessa a falha.
+        exp_list = list(expected)
+        pos = {d: i for i, d in enumerate(exp_list)}
+        presentes = set(pd.DatetimeIndex(clean.index.normalize()))
+        flags = []
+        for d in clean.index.normalize():
+            i = pos[d]
+            flags.append(i > 0 and exp_list[i - 1] in presentes)
+        clean = clean.copy()
+        clean[COLUNA_RETORNO_VALIDO] = np.array(flags, dtype=bool)
+        permitidas = missing
+        info['modo'] = 'falhas isoladas: retornos atravessando a falha descartados'
+        info['retornos_descartados'] = int(len(flags) - sum(flags) - (1 if flags and not flags[0] else 0))
+        info['ultima_falha'] = str(pd.Timestamp(missing.max()).date())
+    elif len(missing):
         corte = missing.max()
         clean = clean.loc[clean.index.normalize() > corte]
         info['ultima_falha'] = str(pd.Timestamp(corte).date())
+        info['modo'] = f'corte após a última falha (mais de {limite} falhas)'
+    else:
+        info['modo'] = 'contínuo'
     info['inicio_efetivo'] = str(clean.index[0].date()) if len(clean) else None
     info['observacoes_usadas'] = int(len(clean))
     if clean.empty:
         raise ValueError('nenhum trecho contínuo válido')
-    validate_history(clean, crypto=crypto, now=now)
+    validate_history(clean, crypto=crypto, now=now, ausencias_permitidas=permitidas)
     return clean, info

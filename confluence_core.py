@@ -562,6 +562,9 @@ def calcular_atr(historico: pd.DataFrame, periodos: int = ATR_PERIODOS) -> dict[
         return vazio
     prev = close.shift(1)
     tr = pd.concat([(high - low), (high - prev).abs(), (low - prev).abs()], axis=1).max(axis=1, skipna=False)
+    # V5.8: True Range que usaria o fechamento de antes de uma sessão ausente é descartado.
+    if "_retorno_valido" in historico.columns:
+        tr = tr.loc[historico["_retorno_valido"].astype(bool).to_numpy()]
     ultimos = tr.iloc[-periodos:]
     if len(ultimos) < periodos or not np.all(np.isfinite(ultimos.to_numpy(dtype=float))):
         return vazio

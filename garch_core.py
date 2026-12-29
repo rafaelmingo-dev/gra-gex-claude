@@ -12,7 +12,7 @@ try:
     import exchange_calendars as xcals
 except Exception:
     xcals = None
-from validation_core import validate_fit, validate_history, completed_session, quote_valid, recortar_historico_continuo
+from validation_core import validate_fit, validate_history, completed_session, quote_valid, recortar_historico_continuo, COLUNA_RETORNO_VALIDO
 CAL_B3 = None
 ERRO_CALENDARIO_B3 = None
 if xcals is not None:
@@ -269,6 +269,11 @@ ATIVOS: dict[str, dict[str, str]] =  {
 ATIVOS["BTC-USD"] = {"nome":"Bitcoin", "setor":"Cripto", "mercado":"CRIPTO", "moeda":"USD"}
 HISTORICO_ANOS = 10
 
+# V5.8: só quando o GARCH(2,2) com HISTORICO_ANOS é rejeitado (persistência ≥ 1 ou
+# não convergiu), o mesmo GARCH(2,2) é reajustado com os retornos dos últimos
+# HISTORICO_ANOS_REAJUSTE anos. Se for rejeitado de novo, o ativo continua sem banda.
+HISTORICO_ANOS_REAJUSTE = 5
+
 MIN_OBSERVACOES = 500
 
 LIMIAR_PROXIMO_PCT = 1.0
@@ -359,7 +364,11 @@ def baixar_historico_diario(codigo: str) -> pd.DataFrame:
         if len(df) < MIN_OBSERVACOES:
             raise ValueError(
                 f'{origem}: histórico insuficiente para {codigo}: '
-                f'{len(df)} observações.'
+                f'{len(df)} observações (mínimo {MIN_OBSERVACOES}; '
+                f"recorte: {qualidade.get('modo', 'N/D')}; "
+                f"sessões ausentes/inválidas: {qualidade.get('sessoes_ausentes_ou_invalidas', 'N/D')}; "
+                f"datas: {', '.join(qualidade.get('datas_falha', [])[:10]) or 'nenhuma'}; "
+                f"início original: {qualidade.get('inicio_original', 'N/D')})."
             )
 
         return df
@@ -534,13 +543,40 @@ def obter_ajuste_garch(codigo: str, historico: pd.DataFrame, data_corte: Any, aj
         raise ValueError('Série de retornos ajustada ausente/incompleta')
     retornos = 100.0 * np.log(serie_retorno / serie_retorno.shift(1))
     retornos = retornos.replace([np.inf, -np.inf], np.nan).dropna()
+    # V5.8: retorno que atravessa uma sessão ausente/inválida não entra no ajuste.
+    if COLUNA_RETORNO_VALIDO in treino.columns:
+        validos = treino[COLUNA_RETORNO_VALIDO].reindex(retornos.index).fillna(False).astype(bool)
+        retornos = retornos.loc[validos.to_numpy()]
     if len(retornos) < MIN_OBSERVACOES:
         raise ValueError(f'Retornos insuficientes para GARCH(2,2): {len(retornos)}.')
     from arch import arch_model
-    modelo = arch_model(retornos, mean='Constant', vol='GARCH', p=2, o=0, q=2, dist=DISTRIBUICAO_GARCH, rescale=False)
-    ajuste = modelo.fit(disp='off', show_warning=False, options={'maxiter': 1000})
-    validate_fit(ajuste)
-    resultado = {'ajuste': ajuste, 'preco_base': preco_base, 'data_base': data_base, 'data_corte': data_corte, 'convergencia': int(ajuste.convergence_flag), 'treino_n': len(retornos), 'treino_inicio': str(retornos.index[0]), 'treino_fim': str(retornos.index[-1]), 'parametros': {str(k):float(v) for k,v in ajuste.params.items()}}
+
+    def _ajustar(serie):
+        modelo = arch_model(serie, mean='Constant', vol='GARCH', p=2, o=0, q=2, dist=DISTRIBUICAO_GARCH, rescale=False)
+        aj = modelo.fit(disp='off', show_warning=False, options={'maxiter': 1000})
+        validate_fit(aj)
+        return aj
+
+    treino_anos = HISTORICO_ANOS
+    motivo_reajuste = None
+    try:
+        ajuste = _ajustar(retornos)
+    except ValueError as erro_10:
+        # Reajuste com 5 anos apenas quando há mais de 5 anos de retornos disponíveis.
+        inicio_5 = data_corte - pd.DateOffset(years=HISTORICO_ANOS_REAJUSTE)
+        retornos_5 = retornos.loc[retornos.index >= inicio_5]
+        if len(retornos_5) >= len(retornos) or len(retornos_5) < MIN_OBSERVACOES:
+            raise
+        try:
+            ajuste = _ajustar(retornos_5)
+        except ValueError as erro_5:
+            raise ValueError(
+                f'{HISTORICO_ANOS} anos: {erro_10} | reajuste {HISTORICO_ANOS_REAJUSTE} anos: {erro_5}'
+            ) from erro_5
+        retornos = retornos_5
+        treino_anos = HISTORICO_ANOS_REAJUSTE
+        motivo_reajuste = f'{HISTORICO_ANOS} anos rejeitado: {erro_10}'
+    resultado = {'ajuste': ajuste, 'preco_base': preco_base, 'data_base': data_base, 'data_corte': data_corte, 'convergencia': int(ajuste.convergence_flag), 'treino_n': len(retornos), 'treino_inicio': str(retornos.index[0]), 'treino_fim': str(retornos.index[-1]), 'parametros': {str(k):float(v) for k,v in ajuste.params.items()}, 'treino_anos': treino_anos, 'motivo_reajuste': motivo_reajuste}
     ajustes_cache[chave] = resultado
     return resultado
 
@@ -574,7 +610,7 @@ def calcular_bandas_periodo(codigo: str, historico: pd.DataFrame, tipo: str, per
                 eventos_periodo[col] = int(eventos[col].fillna(0).ne(0).sum())
         if eventos_periodo.get('Stock Splits',0):
             raise ValueError('Split/grupamento no período; escala nominal não homologada')
-    resultado = {'codigo': codigo, 'tipo': tipo, 'rotulo': rotulo_periodo(tipo, periodo_inicio), 'periodo_inicio': periodo_inicio, 'periodo_fim': fim_periodo(tipo, periodo_inicio), 'data_base': base['data_base'], 'preco_base': preco_base, 'sigma': sigma_periodo, 'vol_pct': sigma_periodo * 100.0, 'menos_2': preco_base * math.exp(-2.0 * sigma_periodo), 'menos_15': preco_base * math.exp(-1.5 * sigma_periodo), 'mais_15': preco_base * math.exp(1.5 * sigma_periodo), 'mais_2': preco_base * math.exp(2.0 * sigma_periodo), 'horizonte': horizonte, 'unidade_horizonte': unidade, 'convergencia': base['convergencia'], 'eventos_periodo': eventos_periodo, 'treino_n':base['treino_n'], 'treino_inicio':base['treino_inicio'], 'treino_fim':base['treino_fim'], 'parametros':base['parametros']}
+    resultado = {'codigo': codigo, 'tipo': tipo, 'rotulo': rotulo_periodo(tipo, periodo_inicio), 'periodo_inicio': periodo_inicio, 'periodo_fim': fim_periodo(tipo, periodo_inicio), 'data_base': base['data_base'], 'preco_base': preco_base, 'sigma': sigma_periodo, 'vol_pct': sigma_periodo * 100.0, 'menos_2': preco_base * math.exp(-2.0 * sigma_periodo), 'menos_15': preco_base * math.exp(-1.5 * sigma_periodo), 'mais_15': preco_base * math.exp(1.5 * sigma_periodo), 'mais_2': preco_base * math.exp(2.0 * sigma_periodo), 'horizonte': horizonte, 'unidade_horizonte': unidade, 'convergencia': base['convergencia'], 'eventos_periodo': eventos_periodo, 'treino_n':base['treino_n'], 'treino_inicio':base['treino_inicio'], 'treino_fim':base['treino_fim'], 'parametros':base['parametros'], 'treino_anos': base.get('treino_anos', HISTORICO_ANOS), 'motivo_reajuste': base.get('motivo_reajuste')}
     if not all(np.isfinite(resultado[k]) and resultado[k] > 0 for k in ("menos_2","menos_15","mais_15","mais_2")):
         raise ValueError("Bandas não finitas ou não positivas")
     bandas_cache[chave] = resultado
@@ -648,7 +684,8 @@ def calcular_bandas_moveis(codigo: str, historico: pd.DataFrame, tipo: str, orig
                  'mais_15': preco_base * math.exp(1.5 * sigma_periodo), 'mais_2': preco_base * math.exp(2.0 * sigma_periodo),
                  'horizonte': horizonte, 'unidade_horizonte': unidade, 'convergencia': base['convergencia'],
                  'eventos_periodo': eventos_periodo, 'treino_n': base['treino_n'], 'treino_inicio': base['treino_inicio'],
-                 'treino_fim': base['treino_fim'], 'parametros': base['parametros']}
+                 'treino_fim': base['treino_fim'], 'parametros': base['parametros'],
+                 'treino_anos': base.get('treino_anos', HISTORICO_ANOS), 'motivo_reajuste': base.get('motivo_reajuste')}
     if not all(np.isfinite(resultado[k]) and resultado[k] > 0 for k in ("menos_2", "menos_15", "mais_15", "mais_2")):
         raise ValueError("Bandas não finitas ou não positivas")
     bandas_cache[chave] = resultado
