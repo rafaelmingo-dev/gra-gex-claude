@@ -1163,6 +1163,40 @@ def memory_text():
     peak_txt = f"{peak:.1f} MB" if np.isfinite(peak) else "N/D"
     return f"RAM atual={current_txt} | pico={peak_txt}"
 
+# V5.7: identificação do papel à vista lida do próprio cadastro B3 (BVBG.028.02).
+# Preenchido por parse_instruments; não participa de nenhum cálculo.
+CADASTRO_PAPEIS_VISTA: dict[str, dict] = {}
+
+
+def classificar_papel_b3(especificacao, cfi):
+    """Rótulo do tipo de papel a partir do código de especificação da B3 (SpcfctnCd).
+
+    Só traduz o código que a B3 publica; o código original fica entre parênteses.
+    Para cotas (CI), o CFI ISO 10962 da própria B3 separa ETF (CE...) de outros fundos.
+    Sem código no cadastro, devolve "N/D".
+    """
+    esp = str(especificacao or "").strip().upper()
+    cfi = str(cfi or "").strip().upper()
+    if not esp:
+        return "N/D"
+    tipo = esp.split()[0]
+    if tipo == "ON":
+        rotulo = "Ação ON"
+    elif tipo.startswith("PN"):
+        rotulo = f"Ação {tipo}"
+    elif tipo == "UNT":
+        rotulo = "Unit"
+    elif tipo == "CI":
+        rotulo = "ETF" if cfi.startswith("CE") else "Cotas de fundo"
+    elif tipo == "DRE":
+        rotulo = "BDR de ETF"
+    elif tipo.startswith("DR"):
+        rotulo = "BDR"
+    else:
+        return esp
+    return f"{rotulo} ({esp})"
+
+
 def parse_instruments(path):
     """Lê BVBG.028.02 e mapeia opções ao ativo-objeto com memória reduzida.
 
@@ -1177,6 +1211,7 @@ def parse_instruments(path):
     monitored_assets = set(ATIVOS_PILOTO)
 
     # Mapeia apenas tickers de formato compatível com o universo à vista.
+    CADASTRO_PAPEIS_VISTA.clear()
     ticker_by_id = {}
     spot_factors = {}
     spot_currencies = {}
@@ -1216,6 +1251,15 @@ def parse_instruments(path):
             currency = element.find(f".//{ns}TradgCcy")
             spot_factors[instrument_id] = factor.text.strip() if factor is not None and factor.text else None
             spot_currencies[instrument_id] = currency.text.strip() if currency is not None and currency.text else None
+            # V5.7: identificação do papel (apenas exibição).
+            def _txt(tag):
+                node = element.find(f".//{ns}{tag}")
+                return node.text.strip() if node is not None and node.text else None
+            CADASTRO_PAPEIS_VISTA[ticker] = {
+                "especificacao": _txt("SpcfctnCd"),
+                "cfi": _txt("CFICd"),
+                "empresa": _txt("CrpnNm"),
+            }
 
         release_xml_element(element)
 
@@ -3231,6 +3275,11 @@ def run_full_pipeline(force=False):
         "price_report_duplicates": price_duplicates_info,
         "oi_diagnostic": oi_diagnostic,
         "universe_audit": universe_audit,
+        "asset_registry": {
+            a: dict(CADASTRO_PAPEIS_VISTA[a], tipo=classificar_papel_b3(
+                CADASTRO_PAPEIS_VISTA[a].get("especificacao"), CADASTRO_PAPEIS_VISTA[a].get("cfi")))
+            for a in sorted(result["underlying_ticker"].unique()) if a in CADASTRO_PAPEIS_VISTA
+        },
         "source_sha256": {k: source_hash(v) for k,v in selected_paths.items()},
         "instrument_file": instrument_xml.name,
         "price_file": price_xml.name,

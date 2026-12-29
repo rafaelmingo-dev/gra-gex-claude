@@ -1508,8 +1508,18 @@ with tab0:
         if ativos_sel:
             df_zonas = df_zonas[df_zonas["Ativo"].isin(ativos_sel)]
 
+        cadastro_b3 = (payload.get("gex_metadata") or {}).get("asset_registry") or {}
+
+        def _o_que_e(ativo):
+            info = cadastro_b3.get(ativo)
+            if not info:
+                return "N/D (recalcule o painel)" if not cadastro_b3 else "N/D no cadastro B3"
+            empresa = info.get("empresa") or "nome N/D"
+            return f"{info.get('tipo', 'N/D')} · {empresa}"
+
         rapida = pd.DataFrame({
             "Ativo": df_zonas["Ativo"],
+            "O que é (cadastro B3)": [_o_que_e(a) for a in df_zonas["Ativo"]],
             "Preço": [fmt_num(v) for v in df_zonas["Preço atual"]],
             "Zona": [f"{_tipo_zona(p, l)}" for p, l in zip(df_zonas["Papel da zona"], df_zonas["Lado da estrutura"])],
             "Faixa (R$)": [f"{fmt_num(a)} – {fmt_num(b)}" for a, b in zip(df_zonas["Zona inferior"], df_zonas["Zona superior"])],
@@ -1525,8 +1535,6 @@ with tab0:
                 "Ativo": df_zonas["Ativo"],
                 "Faixa (R$)": [f"{fmt_num(a)} – {fmt_num(b)}" for a, b in zip(df_zonas["Zona inferior"], df_zonas["Zona superior"])],
                 "Preço usado": [f"{fmt_num(p)} ({fonte_preco.get(a, 'N/D')})" for a, p in zip(df_zonas["Ativo"], df_zonas["Preço atual"])],
-                "Dist. em ATR": [fmt_num(v) for v in df_zonas["Dist Preço→Zona em ATR"]],
-                "Largura em ATR": [fmt_num(v) for v in df_zonas["Largura zona em ATR"]],
                 "Entrada": [fmt_num(v) for v in df_zonas["Entrada ref."]],
                 "Stop": [fmt_num(v) for v in df_zonas["Stop ref."]],
                 "Alvo": [fmt_num(v) for v in df_zonas["Alvo ref."]],
