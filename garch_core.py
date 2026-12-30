@@ -274,6 +274,15 @@ HISTORICO_ANOS = 10
 # HISTORICO_ANOS_REAJUSTE anos. Se for rejeitado de novo, o ativo continua sem banda.
 HISTORICO_ANOS_REAJUSTE = 5
 
+# V5.10: Monte Carlo por simulação histórica filtrada: os choques são os resíduos padronizados
+# REAIS do próprio ajuste GARCH(2,2), sorteados com reposição, e a variância segue a recursão
+# do modelo com os parâmetros estimados (mesmo método do bootstrap do arch, sem o limite de
+# horizonte ≤ 20% da amostra). Sem tendência: a média mu é retirada, como nas bandas ±kσ.
+MC_SIMULACOES = 2000
+MC_PROB_15 = (0.0668072, 0.9331928)   # mesma probabilidade de ±1,5σ (86,64%)
+MC_PROB_2 = (0.0227501, 0.9772499)    # mesma probabilidade de ±2σ (95,45%)
+MC_GRADE = tuple(round(0.005 * i, 3) for i in range(1, 200))  # 0,5% … 99,5%
+
 MIN_OBSERVACOES = 500
 
 LIMIAR_PROXIMO_PCT = 1.0
@@ -644,7 +653,57 @@ def horizonte_movel(codigo: str, tipo: str, origem: Any) -> tuple[int, str]:
     return (int(len(sessoes)), 'pregões')
 
 
-def calcular_bandas_moveis(codigo: str, historico: pd.DataFrame, tipo: str, origem: Any, ajustes_cache: dict[tuple[Any, ...], dict[str, Any]], bandas_cache: dict[tuple[Any, ...], dict[str, Any]]) -> dict[str, Any]:
+def _simular_fhs(ajuste: Any, horizonte: int, rng: np.random.Generator) -> np.ndarray:
+    """Simulação histórica filtrada do GARCH(2,2): choques = resíduos padronizados REAIS do
+    ajuste, sorteados com reposição; variância pela recursão com os parâmetros estimados.
+    Retorna o log-retorno acumulado (sem a média mu) de cada simulação."""
+    par = ajuste.params
+    w = float(par['omega'])
+    a = [float(par[f'alpha[{i}]']) for i in (1, 2)]
+    b = [float(par[f'beta[{i}]']) for i in (1, 2)]
+    resid = np.asarray(ajuste.resid, dtype=float)
+    vol = np.asarray(ajuste.conditional_volatility, dtype=float)
+    ok = np.isfinite(resid) & np.isfinite(vol) & (vol > 0)
+    eta = resid[ok] / vol[ok]
+    if eta.size < 100:
+        raise ValueError(f'resíduos padronizados insuficientes para o Monte Carlo: {eta.size}')
+    e_ult = resid[ok][-2:]            # ε_{t-1}, ε_t (os dois últimos choques reais)
+    h_ult = vol[ok][-2:] ** 2         # σ²_{t-1}, σ²_t
+    n = MC_SIMULACOES
+    e1 = np.full(n, e_ult[-1]); e2 = np.full(n, e_ult[-2])
+    h1 = np.full(n, h_ult[-1]); h2 = np.full(n, h_ult[-2])
+    acum = np.zeros(n)
+    sorteio = rng.integers(0, eta.size, size=(int(horizonte), n))
+    for t in range(int(horizonte)):
+        h = w + a[0] * e1 ** 2 + a[1] * e2 ** 2 + b[0] * h1 + b[1] * h2
+        e = np.sqrt(h) * eta[sorteio[t]]
+        acum += e
+        e2, e1, h2, h1 = e1, e, h1, h
+    return acum / 100.0
+
+
+def simular_monte_carlo(ajuste: Any, horizonte: int, preco_base: float, semente: int, guardar_amostra: bool = False) -> dict[str, Any]:
+    """Distribuição do preço no fim do horizonte por simulação histórica filtrada (sem tendência)."""
+    rng = np.random.default_rng(int(semente) % (2**32 - 1))
+    log_final = _simular_fhs(ajuste, horizonte, rng)
+    if log_final.size != MC_SIMULACOES or not np.all(np.isfinite(log_final)):
+        raise ValueError('simulação Monte Carlo inválida')
+    q = lambda p: float(np.quantile(log_final, p))
+    preco = lambda x: float(preco_base * math.exp(x))
+    out = {
+        'simulacoes': MC_SIMULACOES, 'semente': int(semente) % (2**32 - 1),
+        'faixa_15': (preco(q(MC_PROB_15[0])), preco(q(MC_PROB_15[1]))),
+        'faixa_2': (preco(q(MC_PROB_2[0])), preco(q(MC_PROB_2[1]))),
+        'mediana': preco(q(0.5)),
+        'grade_prob': MC_GRADE,
+        'grade_log': tuple(float(x) for x in np.quantile(log_final, MC_GRADE)),
+    }
+    if guardar_amostra:
+        out['_amostra_log'] = np.sort(log_final)
+    return out
+
+
+def calcular_bandas_moveis(codigo: str, historico: pd.DataFrame, tipo: str, origem: Any, ajustes_cache: dict[tuple[Any, ...], dict[str, Any]], bandas_cache: dict[tuple[Any, ...], dict[str, Any]], guardar_amostra_mc: bool = False) -> dict[str, Any]:
     tipo = tipo.upper()
     origem = normalizar_timestamp(origem).normalize()
     fim = fim_horizonte_movel(tipo, origem)
@@ -688,6 +747,13 @@ def calcular_bandas_moveis(codigo: str, historico: pd.DataFrame, tipo: str, orig
                  'treino_anos': base.get('treino_anos', HISTORICO_ANOS), 'motivo_reajuste': base.get('motivo_reajuste')}
     if not all(np.isfinite(resultado[k]) and resultado[k] > 0 for k in ("menos_2", "menos_15", "mais_15", "mais_2")):
         raise ValueError("Bandas não finitas ou não positivas")
+    # V5.10: Monte Carlo do mesmo ajuste; falha aqui não invalida as bandas ±kσ.
+    try:
+        import zlib
+        semente = zlib.crc32(f"{codigo}|{tipo}|{origem:%Y-%m-%d}".encode('utf-8'))
+        resultado['mc'] = simular_monte_carlo(base['ajuste'], horizonte, preco_base, semente, guardar_amostra_mc)
+    except Exception as erro_mc:  # noqa: BLE001 — registrado, sem inventar valor
+        resultado['mc'] = {'erro': f'{type(erro_mc).__name__}: {erro_mc}'[:300]}
     bandas_cache[chave] = resultado
     return resultado
 

@@ -1589,7 +1589,9 @@ with tab0:
         st.caption(
             "Para cada ativo e horizonte (1, 6 e 12 meses a partir da data-base): o preço usado "
             "(ao vivo ou último fechamento), em que faixa ele está em relação às bandas e qual banda "
-            "está mais perto, com a distância. Só GARCH; não mede confluência com GEX."
+            "está mais perto, com a distância. Só GARCH; não mede confluência com GEX. "
+            "Monte Carlo: 2.000 simulações com os choques reais do próprio ativo (mesmo ajuste GARCH(2,2), sem tendência), "
+            "faixas com a mesma probabilidade das bandas. É informação extra: as zonas continuam usando as bandas ±kσ."
         )
         linhas_b = []
         for _ativo, _res in resultados.items():
@@ -1609,6 +1611,10 @@ with tab0:
                     "Base": f"{fmt_num(_b.get('preco_base'))} ({fmt_data(_b.get('periodo_inicio'))})",
                     "Até": fmt_data(_b.get("periodo_fim")),
                     "σ do horizonte": fmt_pct(_b.get("vol_pct")),
+                    "Monte Carlo 86,6% (≈ ±1,5σ)": (f"{fmt_num((_b.get('mc') or {}).get('faixa_15', (None, None))[0])} – "
+                                                    f"{fmt_num((_b.get('mc') or {}).get('faixa_15', (None, None))[1])}") if (_b.get('mc') or {}).get('faixa_15') else "N/D",
+                    "Monte Carlo 95,4% (≈ ±2σ)": (f"{fmt_num(_b['mc']['faixa_2'][0])} – {fmt_num(_b['mc']['faixa_2'][1])}") if (_b.get('mc') or {}).get('faixa_2') else "N/D",
+                    "Monte Carlo mediana": fmt_num((_b.get('mc') or {}).get('mediana')) if (_b.get('mc') or {}).get('mediana') else "N/D",
                     "Treino GARCH(2,2)": f"{_b.get('treino_anos', 10)} anos" + (" (10 anos rejeitado)" if _b.get("motivo_reajuste") else ""),
                 })
         if linhas_b:
@@ -2164,12 +2170,40 @@ with tab6:
                         "Fechou abaixo −1,5σ": [fmt_pct(v, 1) for v in res_v["Fechou abaixo −1,5σ %"]],
                         "Fechou acima +1,5σ": [fmt_pct(v, 1) for v in res_v["Fechou acima +1,5σ %"]],
                     })
-                    st.dataframe(tab_v, width="stretch", hide_index=True, height=min(820, 38 * (len(tab_v) + 1)))
+                    st.markdown("**Bandas atuais do painel (±1,5σ e ±2σ)**")
+                    r_norm = vg.tabela_resumida(res_v, "normal")
+                    st.dataframe(r_norm, width="stretch", hide_index=True, height=min(620, 38 * (len(r_norm) + 1)))
+                    st.markdown("**Monte Carlo (choques reais do ativo, mesma probabilidade das bandas)**")
+                    r_mc = vg.tabela_resumida(res_v, "mc")
+                    st.dataframe(r_mc, width="stretch", hide_index=True, height=min(620, 38 * (len(r_mc) + 1)))
                     st.caption(
-                        "Leitura: teste de Kupiec (5%) sobre horizontes que não se sobrepõem. 'Consistente' = a frequência de "
-                        "fechamentos fora da banda é compatível com o modelo; 'estreitas demais' = o preço fechou fora mais vezes "
-                        "do que o modelo prevê. Com menos de 20 horizontes independentes o teste é inconclusivo."
+                        "Cada célula: veredito · dentro da faixa de 86,6% na validação · no teste final (esperado 86,6%). "
+                        "Veredito com testes por simulação que respeitam a sobreposição dos horizontes (todos os meses entram; "
+                        "taxa de alarme falso de 5%), na validação e no teste final — o treino não entra. "
+                        "✅ confiável • ⚠️ estreitas = fechou fora mais do que o previsto • ⚠️ largas = menos • "
+                        "⚠️ formato difere = a distância dos fechamentos não segue o modelo • ⚪ inconclusivo = poucos dados. "
+                        "Em 12 meses o teste tem pouco poder: 'confiável' ali significa 'sem evidência contra'."
                     )
+                    if linhas_v["Ativo"].nunique() > 1:
+                        conj = vg.resumo_conjunto(linhas_v, prm["fim_treino"], prm["fim_validacao"])
+                        if not conj.empty:
+                            st.markdown("**Todos os ativos juntos** (cada data conta uma vez; a correlação entre ativos entra no teste)")
+                            conj_tab = pd.DataFrame({
+                                "Horizonte": conj["Horizonte"], "Bloco": conj["Bloco"],
+                                "Ativos · meses": [f"{a} · {m}" for a, m in zip(conj["Ativos"], conj["Meses (datas)"])],
+                                "Bandas: dentro ±1,5σ": [fmt_pct(v, 1) for v in conj.get("Dentro ±1,5σ %", pd.Series([np.nan] * len(conj)))],
+                                "Bandas: veredito": conj.get("Veredito", pd.Series(["—"] * len(conj))),
+                                "MC: dentro 86,6%": [fmt_pct(v, 1) for v in conj.get("MC Dentro ±1,5σ %", pd.Series([np.nan] * len(conj)))],
+                                "MC: veredito": conj.get("MC Veredito", pd.Series(["—"] * len(conj))),
+                            })
+                            st.dataframe(conj_tab, width="stretch", hide_index=True)
+                    with st.expander("Detalhes por bloco (Kupiec, ±2σ, fechamentos fora da banda)"):
+                        st.dataframe(tab_v, width="stretch", hide_index=True, height=min(820, 38 * (len(tab_v) + 1)))
+                        st.caption(
+                            "Leitura: teste de Kupiec (5%) sobre horizontes que não se sobrepõem. 'Consistente' = a frequência de "
+                            "fechamentos fora da banda é compatível com o modelo; 'estreitas demais' = o preço fechou fora mais vezes "
+                            "do que o modelo prevê. Com menos de 20 horizontes independentes o teste é inconclusivo."
+                        )
                     with st.expander("Calibração (medida só no treino) e rompimentos durante o horizonte"):
                         cal_v = pd.DataFrame({
                             "Ativo": res_v["Ativo"], "Horizonte": res_v["Horizonte"], "Bloco": res_v["Bloco"],
