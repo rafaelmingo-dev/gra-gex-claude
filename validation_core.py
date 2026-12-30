@@ -15,11 +15,15 @@ MAX_REL_SPREAD = 0.50
 # sessões além do padrão da biblioteca (~1 ano à frente). As sessões futuras são
 # geradas pelas regras de feriado da própria exchange_calendars.
 CALENDARIO_DIAS_A_FRENTE = 800
+# V5.9: calendário com início fixo em 2007 (o padrão da biblioteca é "20 anos atrás",
+# que andaria com a data de hoje); necessário para a validação histórica do GARCH
+# desde 2007. Não altera nenhuma sessão do período já coberto.
+CALENDARIO_INICIO = '2007-01-01'
 
 
 @lru_cache(maxsize=4)
 def _calendar_until(end_iso):
-    return xcals.get_calendar('BVMF', end=end_iso)
+    return xcals.get_calendar('BVMF', start=CALENDARIO_INICIO, end=end_iso)
 
 
 def calendar():
