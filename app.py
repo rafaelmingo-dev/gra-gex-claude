@@ -2030,200 +2030,215 @@ with tab5:
 
 
 # ======================================================================================
-# V5.9 — VALIDAÇÃO HISTÓRICA DO GARCH (treino, validação, teste final)
+# V5.11 — VALIDAÇÃO HISTÓRICA DO GARCH: todos os ativos, automática, com as faixas de hoje
 # ======================================================================================
 with tab6:
-    import pickle as _pickle
     import validacao_garch as vg
-    from validacao_worker import VAL_LOG, VAL_RESULTADO, ler_status as val_ler_status, \
-        escrever_status as val_escrever_status, validacao_rodando
+    import validacao_worker as vw
 
     st.subheader("Validação histórica das bandas GARCH")
+    _prm_v = vw.parametros_padrao()
     st.caption(
-        "Com o histórico real desde o ano escolhido (padrão 2007), para cada mês do passado o painel refaz exatamente o cálculo que teria feito naquele dia "
-        "(10 anos de dados até a data, mesma regra de falhas do Yahoo, mesmo GARCH(2,2) e reajuste de 5 anos) "
-        "e compara as bandas de 1, 6 e 12 meses com o fechamento REAL no fim de cada horizonte. "
-        f"Pelo modelo, o fechamento deveria ficar dentro de ±1,5σ em {vg.COBERTURA_TEORICA['1,5σ']*100:.1f}% "
-        f"e dentro de ±2σ em {vg.COBERTURA_TEORICA['2σ']*100:.1f}% dos casos. Só dados reais do Yahoo."
+        "Para cada ativo do painel e cada mês desde "
+        f"{_prm_v['inicio_dados'] + 2} (dados desde {_prm_v['inicio_dados']}), o painel refaz o cálculo que teria feito naquele dia "
+        "(10 anos de dados até a data, mesma regra de falhas, GARCH(2,2), reajuste de 5 anos, Monte Carlo) e compara com o "
+        "fechamento REAL no fim de cada horizonte. Pelo modelo, o fechamento deveria ficar dentro da faixa de 86,6% em 86,6% dos casos. "
+        f"Treino até {_prm_v['fim_treino']} • validação {_prm_v['fim_treino'] + 1}–{_prm_v['fim_validacao']} • "
+        f"teste final {_prm_v['fim_validacao'] + 1} em diante. Roda sozinha em segundo plano e é refeita a cada "
+        f"{vw.VALIDADE_DIAS} dias. Só dados reais do Yahoo."
     )
 
     def _val_log_tail(n=20):
         try:
-            return "\n".join(VAL_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-n:])
+            return "\n".join(vw.VAL_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-n:])
         except Exception:
             return ""
 
-    def _val_iniciar(ativos, ini, fim_t, fim_v):
-        if validacao_rodando():
+    def _val_iniciar(forcar=False):
+        if vw.validacao_rodando():
             return False, "Já existe uma validação em andamento."
-        if worker_running():
-            return False, "A atualização principal do painel está rodando; espere ela terminar."
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cmd = [sys.executable, str(MODULE_DIR / "validacao_worker.py"), "--ativos", ",".join(ativos),
-               "--inicio-dados", str(int(ini)), "--fim-treino", str(int(fim_t)), "--fim-validacao", str(int(fim_v))]
+        cmd = [sys.executable, str(MODULE_DIR / "validacao_worker.py"), "--todos"] + (["--forcar"] if forcar else [])
         env = os.environ.copy()
         env.update({"PYTHONUNBUFFERED": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
                     "MKL_NUM_THREADS": "1", "MALLOC_ARENA_MAX": "2"})
-        val_escrever_status(estado="executando", inicio=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat(),
-                            params={"ativos": ativos, "inicio_dados": int(ini), "fim_treino": int(fim_t), "fim_validacao": int(fim_v)})
-        log = open(VAL_LOG, "w", encoding="utf-8")
+        vw.escrever_status(estado="executando", inicio=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat(), params=_prm_v)
+        log = open(vw.VAL_LOG, "w", encoding="utf-8")
         subprocess.Popen(cmd, cwd=str(MODULE_DIR), stdout=log, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, env=env, start_new_session=True)
         log.close()
         for _ in range(20):
-            if validacao_rodando():
+            if vw.validacao_rodando():
                 break
             time.sleep(0.25)
         return True, "Validação iniciada."
 
-    @st.fragment(run_every=5)
+    @st.cache_resource(max_entries=2, show_spinner=False)
+    def _val_carregar(mtime):  # o nome sem '_' faz o Streamlit usar a data do arquivo como chave
+        return vw.ler_resultado()
+
+    def _val_resultado():
+        try:
+            return _val_carregar(vw.VAL_RESULTADO.stat().st_mtime)
+        except FileNotFoundError:
+            return None
+
+    # status: uma execução interrompida (reinício do app) não fica "executando" para sempre
+    est_v = vw.ler_status()
+    if est_v.get("estado") == "executando" and not vw.validacao_rodando():
+        vw.escrever_status(estado="erro", inicio=est_v.get("inicio"),
+                           erro="a validação foi interrompida antes de terminar (reinício do app ou falta de memória)",
+                           fim=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat())
+        est_v = vw.ler_status()
+
+    res_salvo = _val_resultado()
+    ativos_painel = sorted(resultados.keys())
+    fila_v = vw.pendentes(ativos_painel, res_salvo, _prm_v)
+    erro_recente = False
+    if est_v.get("estado") == "erro" and est_v.get("fim"):
+        try:
+            erro_recente = pd.Timestamp.now(tz="America/Sao_Paulo") - pd.Timestamp(est_v["fim"]) < pd.Timedelta(hours=1)
+        except Exception:
+            erro_recente = False
+    # início automático: só quando falta ativo, nada está rodando e não houve falha na última hora
+    if fila_v and not vw.validacao_rodando() and not worker_running() and not erro_recente:
+        _val_iniciar()
+
+    @st.fragment(run_every=10)
     def _val_acompanhar():
-        if not validacao_rodando():
+        if not vw.validacao_rodando():
             st.rerun(scope="app")
-        est = val_ler_status()
-        txt = f"⏳ Validação em andamento desde {fmt_momento(est.get('inicio'))}"
-        if est.get("ativo"):
-            txt += f" — ativo {est.get('ativo_n')}/{est.get('ativos_total')}: {est.get('ativo')}"
-            if est.get("origens_total"):
-                txt += f", mês {est.get('origem_n')}/{est.get('origens_total')}"
-        st.info(txt + ". Pode fechar a tela: o cálculo continua no servidor.")
-        st.code(_val_log_tail(15) or "Iniciando...", language="text")
-        if st.button("Cancelar validação", key="val_cancelar"):
-            pid = est.get("pid")
-            try:
-                if pid:
-                    os.killpg(int(pid), 15)
-            except Exception:
-                pass
-            val_escrever_status(estado="erro", inicio=est.get("inicio"), erro="validação cancelada pelo usuário",
-                                fim=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat())
-            time.sleep(1)
+        est = vw.ler_status()
+        r = _val_resultado()
+        prontos = sum(1 for x in ((r or {}).get("por_ativo") or {}).values() if not x.get("erro"))
+        if st.session_state.get("_val_prontos") is not None and prontos != st.session_state["_val_prontos"]:
+            st.session_state["_val_prontos"] = prontos
             st.rerun(scope="app")
+        st.session_state["_val_prontos"] = prontos
+        txt = f"⏳ Validação automática em andamento: {prontos} de {len(ativos_painel)} ativos prontos"
+        if est.get("pausado"):
+            txt += " — em pausa enquanto a atualização principal do painel roda"
+        elif est.get("etapa"):
+            txt += f" — {est['etapa']}"
+        elif est.get("ativo"):
+            txt += f" — agora: {est['ativo']} ({est.get('ativo_n')}/{est.get('ativos_total')} da fila"
+            txt += f", mês {est.get('origem_n')}/{est.get('origens_total')})" if est.get("origens_total") else ")"
+        st.info(txt + ". A tabela abaixo cresce sozinha; pode fechar a tela.")
+        with st.expander("Log da validação"):
+            st.code(_val_log_tail(15) or "Iniciando...", language="text")
 
-    if validacao_rodando():
+    if vw.validacao_rodando():
         _val_acompanhar()
+    elif est_v.get("estado") == "erro":
+        st.warning(f"A última validação não terminou: {est_v.get('erro')}. Ela recomeça sozinha em até 1 hora.")
+
+    por = (res_salvo or {}).get("por_ativo") or {}
+    validos = {a: r for a, r in por.items() if not r.get("erro") and r.get("resumo") is not None and len(r["resumo"])}
+    com_erro = {a: r["erro"] for a, r in por.items() if r.get("erro")}
+    if not validos:
+        st.info("Ainda não há ativo validado. A validação de todos os ativos do painel começa sozinha; "
+                "os primeiros resultados aparecem em poucos minutos.")
     else:
-        est_v = val_ler_status()
-        if est_v.get("estado") == "executando":
-            val_escrever_status(estado="erro", inicio=est_v.get("inicio"),
-                                erro="a validação foi interrompida antes de terminar (reinício do app ou falta de memória)",
-                                fim=pd.Timestamp.now(tz="America/Sao_Paulo").isoformat())
-            est_v = val_ler_status()
-        if est_v.get("estado") == "erro":
-            st.warning(f"A última validação não terminou: {est_v.get('erro')}")
-            with st.expander("Log da última validação"):
-                st.code(_val_log_tail(40), language="text")
+        res_all = pd.concat([r["resumo"] for r in validos.values()], ignore_index=True)
+        aguardando = [a for a in ativos_painel if a not in validos and a not in com_erro]
+        st.markdown(f"**{len(validos)} ativos validados** • {len(com_erro)} com erro • {len(aguardando)} aguardando")
 
-        opcoes = sorted(resultados.keys())
-        padrao = [a for a in ("PETR4",) if a in opcoes] or opcoes[:1]
-        ativos_val = st.multiselect("Ativos para validar", opcoes, default=padrao, key="val_ativos",
-                                    help="Cada ativo leva cerca de 1 a 2 minutos (cerca de 215 meses desde 2009).")
-        v1, v2, v3 = st.columns(3)
-        ini_d = v1.number_input("Início dos dados (ano)", min_value=2007, max_value=2020, value=vg.INICIO_DADOS_PADRAO, step=1, key="val_ini")
-        fim_t = v2.number_input("Fim do treino (ano)", min_value=2009, max_value=2023, value=vg.FIM_TREINO_PADRAO, step=1, key="val_fim_t")
-        fim_v = v3.number_input("Fim da validação (ano)", min_value=2010, max_value=2025, value=vg.FIM_VALIDACAO_PADRAO, step=1, key="val_fim_v")
-        anos_ok = int(ini_d) < int(fim_t) < int(fim_v)
-        st.caption(f"Dados a partir de {int(ini_d)}; as primeiras bandas saem cerca de 2 anos depois (o GARCH exige "
-                   f"500 pregões antes). Treino: origens até {int(fim_t)} • Validação: {int(fim_t)+1}–{int(fim_v)} • "
-                   f"Teste final: {int(fim_v)+1} em diante. Os anos ficam fixos para cada execução: mudar depois de ver "
-                   "o resultado exige rodar de novo.")
-        if not anos_ok:
-            st.error("Os anos precisam seguir: início dos dados < fim do treino < fim da validação.")
-        if st.button("▶️ Rodar validação", key="val_rodar", disabled=not ativos_val or not anos_ok):
-            ok, msg = _val_iniciar(ativos_val, ini_d, fim_t, fim_v)
-            (st.success if ok else st.error)(msg)
-            time.sleep(1)
-            st.rerun()
+        c1, c2, c3 = st.columns([2, 2, 3])
+        modelo_v = c1.radio("Comparar", ["Bandas atuais do painel", "Monte Carlo"], horizontal=True, key="val_modelo")
+        modelo_k = "normal" if modelo_v.startswith("Bandas") else "mc"
+        mostrar_v = c2.selectbox("Mostrar", ["Todos", "Só ✅ confiáveis em 1 mês", "Só ⚠️ com alerta em 1 mês"], key="val_mostrar")
+        filtro_v = c3.multiselect("Filtrar ativos", sorted(validos), key="val_filtro")
 
-        if VAL_RESULTADO.exists():
+        resumida = vg.tabela_resumida(res_all, modelo_k)
+        if filtro_v:
+            resumida = resumida[resumida["Ativo"].isin(filtro_v)]
+        if mostrar_v.startswith("Só ✅"):
+            resumida = resumida[resumida["1 mês"].str.startswith("✅")]
+        elif mostrar_v.startswith("Só ⚠️"):
+            resumida = resumida[resumida["1 mês"].str.startswith("⚠️")]
+
+        def _faixa_hoje(ativo, per):
+            b = bandas_garch_do_periodo(resultados.get(ativo) or {}, per) if ativo in resultados else None
+            if not b:
+                return "N/D"
+            if modelo_k == "normal":
+                return f"{fmt_num(b.get('menos_15'))} – {fmt_num(b.get('mais_15'))}"
+            f = (b.get("mc") or {}).get("faixa_15")
+            return f"{fmt_num(f[0])} – {fmt_num(f[1])}" if f else "N/D"
+
+        tabela_v = pd.DataFrame({"Ativo": resumida["Ativo"]})
+        for hz, per in (("1 mês", "MENSAL"), ("6 meses", "SEMESTRAL"), ("12 meses", "ANUAL")):
+            tabela_v[f"{hz} — veredito · validação · teste"] = resumida[hz].to_numpy()
+            tabela_v[f"{hz} — faixa 86,6% hoje (R$)"] = [_faixa_hoje(a, per) for a in resumida["Ativo"]]
+        st.dataframe(tabela_v, width="stretch", hide_index=True, height=min(820, 38 * (len(tabela_v) + 1)))
+        st.caption(
+            "Veredito · % dos fechamentos que ficaram dentro da faixa de 86,6% na validação · no teste final (esperado 86,6%). "
+            "Faixa de hoje: os valores atuais da banda ±1,5σ (ou da faixa equivalente do Monte Carlo) para aquele horizonte, "
+            "calculados na última atualização do painel. "
+            "✅ confiável • ⚠️ estreitas = fechou fora mais do que o previsto • ⚠️ largas = menos • "
+            "⚠️ formato difere = a distância dos fechamentos não segue o modelo • ⚪ inconclusivo = poucos dados. "
+            "Testes por simulação que respeitam a sobreposição dos horizontes (alarme falso de 5%); o treino não entra no veredito. "
+            "Em 12 meses o teste tem pouco poder: 'confiável' significa 'sem evidência contra'."
+        )
+
+        conj = (res_salvo or {}).get("conjunto")
+        if conj is not None and len(conj):
+            st.markdown(f"**Todos os ativos juntos** (calculado em {fmt_momento((res_salvo or {}).get('conjunto_em'))}; "
+                        "cada data conta uma vez e a correlação entre ativos entra no teste)")
+            pref = "" if modelo_k == "normal" else "MC "
+            st.dataframe(pd.DataFrame({
+                "Horizonte": conj["Horizonte"], "Bloco": conj["Bloco"],
+                "Ativos · meses": [f"{x} · {m}" for x, m in zip(conj["Ativos"], conj["Meses (datas)"])],
+                "Dentro 86,6%": [fmt_pct(v, 1) for v in conj.get(f"{pref}Dentro ±1,5σ %", pd.Series([np.nan] * len(conj)))],
+                "Dentro 95,4%": [fmt_pct(v, 1) for v in conj.get(f"{pref}Dentro ±2σ %", pd.Series([np.nan] * len(conj)))],
+                "Veredito": conj.get(f"{pref}Veredito", pd.Series(["—"] * len(conj))),
+            }), width="stretch", hide_index=True)
+
+        det = res_all[res_all["Ativo"].isin(filtro_v)] if filtro_v else res_all
+        with st.expander("Detalhes por bloco (Kupiec, ±2σ, fechamentos fora da banda)"):
+            st.dataframe(pd.DataFrame({
+                "Ativo": det["Ativo"], "Horizonte": det["Horizonte"], "Bloco": det["Bloco"],
+                "Origens": det["Período das origens"],
+                "Horizontes (independentes)": [f"{x} ({y})" for x, y in zip(det["Horizontes avaliados"], det["Horizontes independentes"])],
+                "Dentro ±1,5σ": [fmt_pct(v, 1) for v in det["Cobertura ±1,5σ %"]],
+                "Kupiec ±1,5σ": det["Leitura ±1,5σ"],
+                "Dentro ±2σ": [fmt_pct(v, 1) for v in det["Cobertura ±2σ %"]],
+                "Veredito (simulação)": det.get("Veredito", pd.Series(["—"] * len(det))),
+                "MC dentro 86,6%": [fmt_pct(v, 1) for v in det.get("MC Cobertura (todos) ±1,5σ %", pd.Series([np.nan] * len(det)))],
+                "MC veredito": det.get("MC Veredito", pd.Series(["—"] * len(det))),
+                "Fechou abaixo −1,5σ": [fmt_pct(v, 1) for v in det["Fechou abaixo −1,5σ %"]],
+                "Fechou acima +1,5σ": [fmt_pct(v, 1) for v in det["Fechou acima +1,5σ %"]],
+            }), width="stretch", hide_index=True, height=min(820, 38 * (len(det) + 1)))
+        with st.expander("Calibração (medida só no treino) e rompimentos durante o horizonte"):
+            st.dataframe(pd.DataFrame({
+                "Ativo": det["Ativo"], "Horizonte": det["Horizonte"], "Bloco": det["Bloco"],
+                "Fator ±1,5σ (treino)": [fmt_num(v, 3) for v in det["Fator calibração ±1,5σ (do treino)"]],
+                "Dentro ±1,5σ calibrado": [fmt_pct(v, 1) for v in det["Cobertura calibrada ±1,5σ %"]],
+                "Mínima furou −1,5σ no caminho": [fmt_pct(v, 1) for v in det["Mínima furou −1,5σ no caminho %"]],
+                "Máxima furou +1,5σ no caminho": [fmt_pct(v, 1) for v in det["Máxima furou +1,5σ no caminho %"]],
+            }), width="stretch", hide_index=True, height=min(620, 38 * (len(det) + 1)))
+            st.caption("Fator de calibração: quanto a banda precisaria ser multiplicada para cobrir exatamente o esperado, "
+                       "medido só no treino. Nada disso altera as bandas do painel.")
+        if com_erro:
+            with st.expander(f"Ativos com erro na validação ({len(com_erro)}) — tentados de novo em {vw.ESPERA_ERRO_HORAS} h"):
+                st.dataframe(pd.DataFrame({"Ativo": list(com_erro), "Motivo": list(com_erro.values())}), width="stretch", hide_index=True)
+
+        @st.cache_data(max_entries=2, show_spinner=False)
+        def _val_csv(mtime):  # idem: chave = data do arquivo
+            r = vw.ler_resultado() or {}
+            ls = [x["linhas"] for x in (r.get("por_ativo") or {}).values() if x.get("linhas") is not None and not x.get("erro")]
+            if not ls:
+                return b""
+            p0 = r["params"]
+            return vg.atribuir_blocos(pd.concat(ls, ignore_index=True), p0["fim_treino"], p0["fim_validacao"]).to_csv(index=False).encode("utf-8-sig")
+        with st.expander("Baixar e opções"):
             try:
-                with VAL_RESULTADO.open("rb") as f:
-                    val = _pickle.load(f)  # arquivo local gerado pelo próprio validacao_worker
-            except Exception as exc:
-                val = None
-                st.error(f"Resultado da validação ilegível: {exc}")
-            if val:
-                prm = val["params"]
-                st.markdown(f"**Última validação:** {fmt_momento(val.get('gerado_em'))} • ativos: {', '.join(prm['ativos'])} • "
-                            f"dados desde {prm.get('inicio_dados', 'N/D')}, treino até {prm['fim_treino']}, "
-                            f"validação até {prm['fim_validacao']}, teste final depois.")
-                if int(fim_t) != prm["fim_treino"] or int(fim_v) != prm["fim_validacao"] or int(ini_d) != prm.get("inicio_dados", int(ini_d)):
-                    st.caption("Os anos escolhidos acima são diferentes dos desta validação; a tabela abaixo usa os anos da execução.")
-                for a_err, msg in (val.get("erros") or {}).items():
-                    st.error(f"{a_err}: {msg}")
-                hist_info = val.get("historicos") or {}
-                if hist_info:
-                    st.caption("Histórico real usado: " + " • ".join(f"{k} {fmt_data(v['inicio'])} a {fmt_data(v['fim'])}" for k, v in hist_info.items()))
-                linhas_v = val.get("linhas")
-                res_v = vg.resumo(linhas_v, prm["fim_treino"], prm["fim_validacao"]) if linhas_v is not None and len(linhas_v) else pd.DataFrame()
-                if res_v.empty:
-                    st.info("Sem horizontes avaliados nesta validação.")
-                else:
-                    tab_v = pd.DataFrame({
-                        "Ativo": res_v["Ativo"], "Horizonte": res_v["Horizonte"], "Bloco": res_v["Bloco"],
-                        "Origens": res_v["Período das origens"],
-                        "Horizontes (independentes)": [f"{a} ({b})" for a, b in zip(res_v["Horizontes avaliados"], res_v["Horizontes independentes"])],
-                        "Dentro ±1,5σ (esperado 86,6%)": [fmt_pct(v, 1) for v in res_v["Cobertura ±1,5σ %"]],
-                        "Leitura ±1,5σ": res_v["Leitura ±1,5σ"],
-                        "Dentro ±2σ (esperado 95,4%)": [fmt_pct(v, 1) for v in res_v["Cobertura ±2σ %"]],
-                        "Leitura ±2σ": res_v["Leitura ±2σ"],
-                        "Fechou abaixo −1,5σ": [fmt_pct(v, 1) for v in res_v["Fechou abaixo −1,5σ %"]],
-                        "Fechou acima +1,5σ": [fmt_pct(v, 1) for v in res_v["Fechou acima +1,5σ %"]],
-                    })
-                    st.markdown("**Bandas atuais do painel (±1,5σ e ±2σ)**")
-                    r_norm = vg.tabela_resumida(res_v, "normal")
-                    st.dataframe(r_norm, width="stretch", hide_index=True, height=min(620, 38 * (len(r_norm) + 1)))
-                    st.markdown("**Monte Carlo (choques reais do ativo, mesma probabilidade das bandas)**")
-                    r_mc = vg.tabela_resumida(res_v, "mc")
-                    st.dataframe(r_mc, width="stretch", hide_index=True, height=min(620, 38 * (len(r_mc) + 1)))
-                    st.caption(
-                        "Cada célula: veredito · dentro da faixa de 86,6% na validação · no teste final (esperado 86,6%). "
-                        "Veredito com testes por simulação que respeitam a sobreposição dos horizontes (todos os meses entram; "
-                        "taxa de alarme falso de 5%), na validação e no teste final — o treino não entra. "
-                        "✅ confiável • ⚠️ estreitas = fechou fora mais do que o previsto • ⚠️ largas = menos • "
-                        "⚠️ formato difere = a distância dos fechamentos não segue o modelo • ⚪ inconclusivo = poucos dados. "
-                        "Em 12 meses o teste tem pouco poder: 'confiável' ali significa 'sem evidência contra'."
-                    )
-                    if linhas_v["Ativo"].nunique() > 1:
-                        conj = vg.resumo_conjunto(linhas_v, prm["fim_treino"], prm["fim_validacao"])
-                        if not conj.empty:
-                            st.markdown("**Todos os ativos juntos** (cada data conta uma vez; a correlação entre ativos entra no teste)")
-                            conj_tab = pd.DataFrame({
-                                "Horizonte": conj["Horizonte"], "Bloco": conj["Bloco"],
-                                "Ativos · meses": [f"{a} · {m}" for a, m in zip(conj["Ativos"], conj["Meses (datas)"])],
-                                "Bandas: dentro ±1,5σ": [fmt_pct(v, 1) for v in conj.get("Dentro ±1,5σ %", pd.Series([np.nan] * len(conj)))],
-                                "Bandas: veredito": conj.get("Veredito", pd.Series(["—"] * len(conj))),
-                                "MC: dentro 86,6%": [fmt_pct(v, 1) for v in conj.get("MC Dentro ±1,5σ %", pd.Series([np.nan] * len(conj)))],
-                                "MC: veredito": conj.get("MC Veredito", pd.Series(["—"] * len(conj))),
-                            })
-                            st.dataframe(conj_tab, width="stretch", hide_index=True)
-                    with st.expander("Detalhes por bloco (Kupiec, ±2σ, fechamentos fora da banda)"):
-                        st.dataframe(tab_v, width="stretch", hide_index=True, height=min(820, 38 * (len(tab_v) + 1)))
-                        st.caption(
-                            "Leitura: teste de Kupiec (5%) sobre horizontes que não se sobrepõem. 'Consistente' = a frequência de "
-                            "fechamentos fora da banda é compatível com o modelo; 'estreitas demais' = o preço fechou fora mais vezes "
-                            "do que o modelo prevê. Com menos de 20 horizontes independentes o teste é inconclusivo."
-                        )
-                    with st.expander("Calibração (medida só no treino) e rompimentos durante o horizonte"):
-                        cal_v = pd.DataFrame({
-                            "Ativo": res_v["Ativo"], "Horizonte": res_v["Horizonte"], "Bloco": res_v["Bloco"],
-                            "Fator ±1,5σ (treino)": [fmt_num(v, 3) for v in res_v["Fator calibração ±1,5σ (do treino)"]],
-                            "Dentro ±1,5σ calibrado": [fmt_pct(v, 1) for v in res_v["Cobertura calibrada ±1,5σ %"]],
-                            "Fator ±2σ (treino)": [fmt_num(v, 3) for v in res_v["Fator calibração ±2σ (do treino)"]],
-                            "Dentro ±2σ calibrado": [fmt_pct(v, 1) for v in res_v["Cobertura calibrada ±2σ %"]],
-                            "Mínima furou −1,5σ no caminho": [fmt_pct(v, 1) for v in res_v["Mínima furou −1,5σ no caminho %"]],
-                            "Máxima furou +1,5σ no caminho": [fmt_pct(v, 1) for v in res_v["Máxima furou +1,5σ no caminho %"]],
-                        })
-                        st.dataframe(cal_v, width="stretch", hide_index=True)
-                        st.caption(
-                            "Fator de calibração: quanto a banda precisaria ser multiplicada para cobrir exatamente o esperado, "
-                            "medido SÓ no treino e aplicado sem mudança na validação e no teste final. Se a cobertura calibrada "
-                            "fica perto do esperado fora do treino, o ajuste se sustenta. Nada disso altera as bandas do painel. "
-                            "'Furou no caminho' = a mínima (ou máxima) do dia ultrapassou a banda em algum pregão do horizonte; "
-                            "o modelo projeta o fechamento no fim do horizonte, então não há percentual teórico para comparar."
-                        )
-                    with st.expander("Origens avaliadas, rejeitadas e horizontes ainda abertos"):
-                        st.dataframe(vg.contagem_situacoes(linhas_v), width="stretch", hide_index=True)
-                    st.download_button("Baixar todos os horizontes (CSV)",
-                                       vg.atribuir_blocos(linhas_v, prm["fim_treino"], prm["fim_validacao"]).to_csv(index=False).encode("utf-8-sig"),
-                                       "validacao_garch_horizontes.csv", "text/csv", key="val_csv")
+                st.download_button("Baixar todos os horizontes (CSV)", _val_csv(vw.VAL_RESULTADO.stat().st_mtime),
+                                   "validacao_garch_horizontes.csv", "text/csv", key="val_csv")
+            except FileNotFoundError:
+                pass
+            if st.button("Revalidar todos os ativos agora", key="val_forcar", disabled=vw.validacao_rodando()):
+                ok, msg = _val_iniciar(forcar=True)
+                (st.success if ok else st.error)(msg)
+                time.sleep(1)
+                st.rerun()

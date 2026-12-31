@@ -272,10 +272,12 @@ def _z_nulos(s, e, n_dias, ativos_idx, n_ativos, rho, k, rng):
     """z simulados sob H0 (z ~ N(0,1)) com a MESMA sobreposição de datas: cada z é a soma
     normalizada dos choques diários do seu horizonte; ativos correlacionados por um fator
     comum (rho) estimado dos dados."""
-    choque_f = rng.standard_normal((k, n_dias + 1))
-    choque_i = rng.standard_normal((k, n_ativos, n_dias + 1))
-    daily = math.sqrt(max(rho, 0.0)) * choque_f[:, None, :] + math.sqrt(1 - max(rho, 0.0)) * choque_i
-    acum = np.concatenate([np.zeros((k, n_ativos, 1)), np.cumsum(daily[:, :, 1:], axis=2)], axis=2)
+    choque_f = rng.standard_normal((k, n_dias + 1), dtype=np.float32)
+    daily = rng.standard_normal((k, n_ativos, n_dias + 1), dtype=np.float32)
+    daily *= np.float32(math.sqrt(1 - max(rho, 0.0)))
+    daily += np.float32(math.sqrt(max(rho, 0.0))) * choque_f[:, None, :]
+    daily[:, :, 0] = 0.0
+    acum = np.cumsum(daily, axis=2, dtype=np.float32)  # acum[..., i] = soma dos choques 1..i
     tamanho = np.maximum(e - s, 1)
     return (acum[:, ativos_idx, e] - acum[:, ativos_idx, s]) / np.sqrt(tamanho)
 
@@ -307,9 +309,13 @@ def teste_simulado(z: np.ndarray, origens, fins, ativos=None, semente: int = 0) 
     s, e, n_dias = _posicoes(origens, fins)
     rng = np.random.default_rng(int(semente) % (2**32 - 1))
     obs = _estatisticas(z)
-    nulos = []
-    for _ in range(SIMULACOES_NULAS // 250):
-        nulos.append(_estatisticas(_z_nulos(s, e, n_dias, idx, len(nomes), rho, 250, rng)))
+    # lotes pequenos o bastante para caber na memória do Streamlit (~10 milhões de números por lote)
+    lote = int(max(5, min(250, 1e7 // max(1, len(nomes) * (n_dias + 1)))))
+    nulos, feitas = [], 0
+    while feitas < SIMULACOES_NULAS:
+        k = min(lote, SIMULACOES_NULAS - feitas)
+        nulos.append(_estatisticas(_z_nulos(s, e, n_dias, idx, len(nomes), rho, k, rng).astype(float)))
+        feitas += k
     nulos = np.concatenate(nulos)
     def bicaudal(j, esperado):
         dif_obs = abs(obs[j] - esperado)
